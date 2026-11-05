@@ -1,0 +1,102 @@
+# Kiteline
+
+Your coding agents, from your phone. Kiteline runs on your Mac or Linux box, finds the
+Claude Code, Codex, Gemini CLI, Pi and OpenCode sessions you already have open, and shows them
+on your phone, live. One small Rust binary; nothing to install on the agents' side.
+
+> **Status: phase 1 (read-only).** The phone can see every session, its live state
+> (working / waiting on you / open) and the conversation. Sending messages, approving tool calls
+> and notifications come in phase 2. Not yet released.
+
+## Quick start
+
+```sh
+kl setup              # choose the phone password
+kl serve --tunnel     # run, open an HTTPS link, print a pairing QR code
+```
+
+Scan the QR code with your phone camera, sign in with the password, then add the page to your
+Home Screen. To keep Kiteline running in the background:
+
+```sh
+kl install            # launchd on macOS, systemd --user on Linux
+kl status
+kl doctor             # explains any problem and how to fix it
+```
+
+On a headless Linux server, `kl install` also tells you to turn on lingering once
+(`sudo loginctl enable-linger $USER`) so the service survives logout and reboot.
+
+## How the phone connects
+
+Kiteline only listens on `127.0.0.1:4390`. The phone needs HTTPS (for install to Home Screen and,
+later, notifications), so pick one:
+
+| Option | Command | Notes |
+|---|---|---|
+| Cloudflare quick tunnel | `kl serve --tunnel` | Needs `cloudflared`. Random URL each run. |
+| Tailscale | `tailscale serve --bg 4390` | Stable `https://<machine>.<tailnet>.ts.net`, only your devices. |
+| LAN, self-signed | `kl serve --lan` | Port 4391; the phone warns about the certificate and cannot install the app. Quick checks only. |
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `kl` / `kl sessions [--all] [--json]` | List running (and recent) agent sessions |
+| `kl setup`, `kl password` | Set / change the phone password |
+| `kl serve [--port N] [--lan] [--tunnel]` | Run the server in the foreground |
+| `kl pair [--url URL]` | One-time pairing QR code / link (10 minutes) |
+| `kl devices`, `kl devices approve ID`, `kl devices revoke ID` | Manage phones |
+| `kl install [--dry-run]`, `kl uninstall` | Background service |
+| `kl status`, `kl doctor` | Is it running; what's wrong |
+
+## Security model
+
+- **Password + device approval.** A phone signs in with the password. With a pairing code (from
+  the QR code) it is approved at once; otherwise it waits until you run `kl devices approve <id>`
+  on the computer.
+- **Nothing is trusted for coming from 127.0.0.1.** Tunnels and other users on the same machine
+  arrive there too. Only the CLI, running as you, can set the password, create pairing codes or
+  approve devices (files are `0600` in a `0700` folder).
+- Password hashed with Argon2id; device cookies are random 256-bit secrets stored as SHA-256 hashes;
+  `HttpOnly; SameSite=Strict` (and `Secure` over HTTPS); 30-day expiry.
+- Sign-in rate limit: 8 per minute per IP, 60 per hour overall.
+- Strict CSP (no inline script), `frame-ancestors 'none'`, same-origin check on the API,
+  no transcript paths sent to the phone.
+- Kiteline only **reads** agent transcripts (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.pi`).
+
+## Where things live
+
+| | macOS | Linux |
+|---|---|---|
+| Data (password hash, devices, logs) | `~/Library/Application Support/Kiteline` | `~/.local/share/kiteline` |
+| Config | `<data>/config.toml` | same |
+| Service | `~/Library/LaunchAgents/dev.kiteline.agent.plist` | `~/.config/systemd/user/kiteline.service` |
+
+Override the data folder with `KITELINE_HOME`.
+
+`config.toml` (all optional):
+
+```toml
+port = 4390              # 127.0.0.1 listener
+lan = false              # also serve HTTPS on the LAN
+lan_port = 4391
+scan_interval_secs = 3
+history_days = 30        # hide older history (0 = all)
+```
+
+## Development
+
+```sh
+cargo test --workspace                       # unit + API tests
+tests/smoke.sh                               # real binary over HTTP (auth, SSE, TLS, shutdown)
+(cd web/test && npm install && node ui.test.js)   # phone UI end to end (jsdom)
+```
+
+Crates: `kl-core` (types, paths, config), `kl-parsers` (transcripts), `kl-platform` (processes,
+live state), `kl-server` (HTTP, auth, web app), `kl-cli` (the `kl` / `kiteline` binaries).
+The phone app is plain HTML/CSS/JS in `web/`, embedded into the binary.
+
+## License
+
+Apache-2.0. Includes code ported from [Shed](https://github.com/IAmUnbounded/shed) (MIT); see `NOTICE`.

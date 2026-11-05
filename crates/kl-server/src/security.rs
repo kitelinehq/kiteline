@@ -72,13 +72,23 @@ pub async fn harden(req: Request, next: Next) -> Response {
     res
 }
 
-/// Cross-site requests to the API are refused: `Origin` must be absent or match `Host`.
+/// Cross-site requests to the API are refused: `Origin` must be absent or match `Host`
+/// (or `X-Forwarded-Host` from a local proxy that rewrites `Host`).
 pub async fn same_origin(req: Request, next: Next) -> Response {
     if req.uri().path().starts_with("/api/") {
         if let Some(origin) = req.headers().get(header::ORIGIN) {
-            let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+            let hv = |n: header::HeaderName| req.headers().get(n).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
+            let host = hv(header::HOST);
+            let peer = req
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0)
+                .or_else(|| req.extensions().get::<axum::extract::connect_info::MockConnectInfo<SocketAddr>>().map(|m| m.0));
+            let from_loopback = peer.is_some_and(|p| p.ip().is_loopback());
+            let fwd_host = if from_loopback { hv(header::HeaderName::from_static("x-forwarded-host")) } else { String::new() };
             let origin_host = origin.to_str().ok().and_then(|o| o.split_once("://").map(|(_, rest)| rest.trim_end_matches('/')));
-            if origin_host != Some(host) || host.is_empty() {
+            let ok = origin_host.is_some_and(|o| (!host.is_empty() && o == host) || (!fwd_host.is_empty() && o == fwd_host));
+            if !ok {
                 return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"error": "cross-origin request refused"}))).into_response();
             }
         } else if req.method() != Method::GET && req.method() != Method::HEAD {

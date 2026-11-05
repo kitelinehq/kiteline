@@ -1,6 +1,6 @@
 //! Text helpers shared by all transcript readers.
 //!
-//! Ported from Shed (`server/sessions.js`, MIT, Copyright (c) Shed contributors) with fixes:
+//! Ported from Shed (`server/sessions.js`, MIT, Copyright (c) 2026 Sukhad Anand) with fixes:
 //! slash commands are shown as `/cmd args` instead of hidden, and short replies ("yes", "ok")
 //! stay in the conversation view (they are only skipped as session titles).
 

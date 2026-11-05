@@ -204,3 +204,20 @@ async fn rate_limit_kicks_in() {
     }
     assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
 }
+
+#[tokio::test]
+async fn proxy_that_rewrites_host_is_accepted_only_from_loopback() {
+    let e = env();
+    let mk = || {
+        let mut req = post("/api/auth", json!({"password":"x"}));
+        let h = req.headers_mut();
+        h.insert(header::HOST, "127.0.0.1:4390".parse().unwrap());
+        h.insert(header::ORIGIN, "https://box.tailnet.ts.net".parse().unwrap());
+        h.insert("x-forwarded-host", "box.tailnet.ts.net".parse().unwrap());
+        req
+    };
+    let (s, _, _) = call(&svc(&e.app, "127.0.0.1:5000"), mk()).await;
+    assert_ne!(s, StatusCode::FORBIDDEN, "local proxy with X-Forwarded-Host passes the origin check");
+    let (s, _, _) = call(&svc(&e.app, "203.0.113.1:5000"), mk()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "X-Forwarded-Host from the network is ignored");
+}
