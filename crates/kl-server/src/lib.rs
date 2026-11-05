@@ -51,9 +51,12 @@ pub struct ServeOptions {
 pub async fn serve(app: Arc<App>, opts: ServeOptions) -> anyhow::Result<()> {
     tokio::spawn(state::scanner(app.clone()));
     let local: SocketAddr = ([127, 0, 0, 1], opts.port).into();
-    let listener = tokio::net::TcpListener::bind(local).await.map_err(|e| anyhow::anyhow!("cannot listen on {local}: {e} (is another kl running? see `kl status`)"))?;
+    let listener = tokio::net::TcpListener::bind(local)
+        .await
+        .map_err(|e| anyhow::anyhow!("cannot listen on {local}: {e} (is another kl running? see `kl status`)"))?;
     tracing::info!("listening on http://{local}");
-    let local_srv = axum::serve(listener, router(app.clone(), false).into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown());
+    let local_srv = axum::serve(listener, router(app.clone(), false).into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(shutdown());
 
     if opts.lan {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -68,7 +71,8 @@ pub async fn serve(app: Arc<App>, opts: ServeOptions) -> anyhow::Result<()> {
             shutdown().await;
             h2.graceful_shutdown(Some(std::time::Duration::from_secs(2)));
         });
-        let lan_srv = axum_server::bind_rustls(lan, cfg).handle(handle).serve(router(app, true).into_make_service_with_connect_info::<SocketAddr>());
+        let lan_srv =
+            axum_server::bind_rustls(lan, cfg).handle(handle).serve(router(app, true).into_make_service_with_connect_info::<SocketAddr>());
         let (a, b) = tokio::join!(local_srv, lan_srv);
         a?;
         b?;
@@ -83,9 +87,12 @@ pub fn hostname() -> String {
     let ok = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) } == 0;
     let name = if ok { String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == 0).unwrap_or(0)]).into_owned() } else { String::new() };
     let name = name.trim_end_matches(".local").to_string();
-    if name.is_empty() { "localhost".into() } else { name }
+    if name.is_empty() {
+        "localhost".into()
+    } else {
+        name
+    }
 }
-
 
 async fn shutdown() {
     let ctrl_c = async {

@@ -99,12 +99,21 @@ mod tests {
         // Native Claude (comm is its version).
         assert_eq!(classify(&p("2.1.318", "/Users/u/.local/share/claude/versions/2.1.318", &["claude"])), Some(Harness::Claude));
         // npm Claude with native exe.
-        assert_eq!(classify(&p("claude", "/usr/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe", &["claude"])), Some(Harness::Claude));
+        assert_eq!(
+            classify(&p("claude", "/usr/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe", &["claude"])),
+            Some(Harness::Claude)
+        );
         // Codex musl binary and npm node wrapper.
-        assert_eq!(classify(&p("codex", "/usr/lib/node_modules/@openai/codex/vendor/x86_64-unknown-linux-musl/codex/codex", &["codex"])), Some(Harness::Codex));
+        assert_eq!(
+            classify(&p("codex", "/usr/lib/node_modules/@openai/codex/vendor/x86_64-unknown-linux-musl/codex/codex", &["codex"])),
+            Some(Harness::Codex)
+        );
         assert_eq!(classify(&p("node", "/usr/bin/node", &["node", "/usr/local/bin/codex"])), Some(Harness::Codex));
         // Gemini under node.
-        assert_eq!(classify(&p("node", "/usr/bin/node", &["node", "/opt/lib/node_modules/@google/gemini-cli/dist/index.js"])), Some(Harness::Gemini));
+        assert_eq!(
+            classify(&p("node", "/usr/bin/node", &["node", "/opt/lib/node_modules/@google/gemini-cli/dist/index.js"])),
+            Some(Harness::Gemini)
+        );
         assert_eq!(classify(&p("opencode", "/Users/u/.opencode/bin/opencode", &["opencode"])), Some(Harness::Opencode));
     }
 

@@ -84,9 +84,13 @@ enum Cmd {
 enum DeviceCmd {
     List,
     /// Approve a pending device (id or unique prefix).
-    Approve { id: String },
+    Approve {
+        id: String,
+    },
     /// Remove a device; it must sign in again.
-    Revoke { id: String },
+    Revoke {
+        id: String,
+    },
 }
 
 pub fn main() -> ExitCode {
@@ -145,7 +149,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Doctor => {
             let (paths, config) = load()?;
             let ok = doctor::run(&paths, &config);
-            if ok { Ok(()) } else { Err(anyhow::anyhow!("doctor found problems (see ✗ above)")) }
+            if ok {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("doctor found problems (see ✗ above)"))
+            }
         }
         Cmd::Install { dry_run } => {
             let (paths, config) = load()?;
@@ -235,7 +243,9 @@ fn pair(url: Option<String>) -> anyhow::Result<()> {
     let (paths, config) = load()?;
     let files = AuthFiles::new(&paths);
     anyhow::ensure!(files.password_set()?, "set a password first: kl setup");
-    let base = url.or_else(|| client::Runtime::read(&paths).and_then(|r| r.tunnel_url)).unwrap_or_else(|| format!("http://localhost:{}", config.port));
+    let base = url
+        .or_else(|| client::Runtime::read(&paths).and_then(|r| r.tunnel_url))
+        .unwrap_or_else(|| format!("http://localhost:{}", config.port));
     print_pairing(&files, &base)?;
     println!("The phone signs in with your password; this code approves it without `kl devices approve`.");
     Ok(())
@@ -291,9 +301,22 @@ fn print_sessions(paths: &Paths, config: &Config, all: bool, json: bool) -> anyh
             LiveState::History => "       ",
         };
         let ago = chrono::Utc::now().signed_duration_since(s.updated_at);
-        let ago = if ago.num_minutes() < 60 { format!("{}m", ago.num_minutes()) } else if ago.num_hours() < 48 { format!("{}h", ago.num_hours()) } else { format!("{}d", ago.num_days()) };
+        let ago = if ago.num_minutes() < 60 {
+            format!("{}m", ago.num_minutes())
+        } else if ago.num_hours() < 48 {
+            format!("{}h", ago.num_hours())
+        } else {
+            format!("{}d", ago.num_days())
+        };
         let dir = std::path::Path::new(&s.cwd).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        println!("{state} {:<8} {:>4}  {:<18} {}{}", s.harness, ago, kl_parsers::text::truncate_chars(&dir, 18), kl_parsers::text::truncate_chars(&s.title, 70), if s.tty.is_empty() { String::new() } else { format!("  [{}]", s.tty) });
+        println!(
+            "{state} {:<8} {:>4}  {:<18} {}{}",
+            s.harness,
+            ago,
+            kl_parsers::text::truncate_chars(&dir, 18),
+            kl_parsers::text::truncate_chars(&s.title, 70),
+            if s.tty.is_empty() { String::new() } else { format!("  [{}]", s.tty) }
+        );
     }
     if !all {
         let hidden = snap.sessions.len() - list.len();
@@ -306,15 +329,16 @@ fn print_sessions(paths: &Paths, config: &Config, all: bool, json: bool) -> anyh
 
 fn status() -> anyhow::Result<()> {
     let (paths, config) = load()?;
-    match client::health(config.port) {
+    let rt = client::Runtime::read(&paths);
+    let port = rt.as_ref().map(|r| r.port).unwrap_or(config.port);
+    match client::health(port) {
         Ok(v) => {
-            let rt = client::Runtime::read(&paths);
-            println!("Kiteline {} is running on http://127.0.0.1:{}", v, config.port);
+            println!("Kiteline {v} is running on http://127.0.0.1:{port}");
             if let Some(url) = rt.and_then(|r| r.tunnel_url) {
                 println!("Tunnel: {url}");
             }
             Ok(())
         }
-        Err(e) => Err(anyhow::anyhow!("not running on port {} ({e}). Start it with `kl serve` or `kl install`.", config.port)),
+        Err(e) => Err(anyhow::anyhow!("not running on port {port} ({e}). Start it with `kl serve` or `kl install`.")),
     }
 }

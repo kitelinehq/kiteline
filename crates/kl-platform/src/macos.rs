@@ -122,10 +122,7 @@ pub fn processes() -> Vec<ProcInfo> {
 pub fn open_files(pid: i32) -> Vec<PathBuf> {
     let Ok(info) = pidinfo::<BSDInfo>(pid, 0) else { return vec![] };
     let Ok(fds) = listpidinfo::<ListFDs>(pid, info.pbi_nfiles as usize) else { return vec![] };
-    fds.iter()
-        .filter(|f| matches!(ProcFDType::from(f.proc_fdtype), ProcFDType::VNode))
-        .filter_map(|f| vnode_path(pid, f.proc_fd))
-        .collect()
+    fds.iter().filter(|f| matches!(ProcFDType::from(f.proc_fdtype), ProcFDType::VNode)).filter_map(|f| vnode_path(pid, f.proc_fd)).collect()
 }
 
 #[cfg(test)]

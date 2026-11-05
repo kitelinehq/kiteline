@@ -24,7 +24,8 @@ fn serve(path: &str, headers: &HeaderMap) -> Response {
     }
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     // HTML and the service worker must revalidate so updates reach the phone; the rest can be cached briefly.
-    let cache = if path.ends_with(".html") || path == "sw.js" || path.ends_with(".webmanifest") { "no-cache" } else { "public, max-age=300" };
+    let cache =
+        if path.ends_with(".html") || path == "sw.js" || path.ends_with(".webmanifest") { "no-cache" } else { "public, max-age=300" };
     let mut res = (StatusCode::OK, file.data.into_owned()).into_response();
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_str(mime.as_ref()).unwrap());

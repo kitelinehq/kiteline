@@ -70,7 +70,13 @@ pub fn messages(path: &Path) -> Vec<Message> {
     let Some(data) = load(path) else { return vec![] };
     let mut out = Vec::new();
     for m in data.get("messages").and_then(Value::as_array).into_iter().flatten() {
-        let role = if is_user(m) { Role::User } else if is_reply(m) { Role::Assistant } else { continue };
+        let role = if is_user(m) {
+            Role::User
+        } else if is_reply(m) {
+            Role::Assistant
+        } else {
+            continue;
+        };
         let raw = text_of(m);
         if role == Role::User && is_injected(&raw) {
             continue;

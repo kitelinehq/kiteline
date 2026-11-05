@@ -74,7 +74,8 @@ pub fn parse_export(json: &str) -> Vec<Message> {
     for m in v.get("messages").and_then(Value::as_array).into_iter().flatten() {
         let role = m.get("role").or_else(|| m.pointer("/info/role")).and_then(Value::as_str).unwrap_or("assistant");
         let role = if role == "user" { Role::User } else { Role::Assistant };
-        let raw = ["content", "text", "parts"].iter().filter_map(|k| m.get(*k)).map(content_text).find(|t| !t.is_empty()).unwrap_or_default();
+        let raw =
+            ["content", "text", "parts"].iter().filter_map(|k| m.get(*k)).map(content_text).find(|t| !t.is_empty()).unwrap_or_default();
         let text = display_text(&raw, MESSAGE_LIMIT);
         if !text.is_empty() {
             let at = m.get("timestamp").or_else(|| m.pointer("/time/created")).map(|t| t.to_string().trim_matches('"').to_string());
@@ -99,7 +100,8 @@ mod tests {
         assert_eq!(s.id, "opencode:ses_1");
         assert_eq!(s.cwd, "/w/ci");
         assert_eq!(s.updated_at.timestamp_millis(), 1793900000000);
-        let export = r#"{"messages":[{"info":{"role":"user"},"parts":[{"type":"text","text":"why red?"}]},{"role":"assistant","content":"lint"}]}"#;
+        let export =
+            r#"{"messages":[{"info":{"role":"user"},"parts":[{"type":"text","text":"why red?"}]},{"role":"assistant","content":"lint"}]}"#;
         let m = parse_export(export);
         assert_eq!(m.len(), 2);
         assert_eq!(m[0].role, Role::User);

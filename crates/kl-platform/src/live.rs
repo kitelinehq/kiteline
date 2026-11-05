@@ -92,7 +92,11 @@ fn claude_state(status: &str) -> LiveState {
 
 fn recent_state(s: &Session) -> LiveState {
     let age = chrono::Utc::now().signed_duration_since(s.updated_at);
-    if age.num_seconds() < 90 { LiveState::Working } else { LiveState::Open }
+    if age.num_seconds() < 90 {
+        LiveState::Working
+    } else {
+        LiveState::Open
+    }
 }
 
 fn file_state(s: &Session) -> LiveState {

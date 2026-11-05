@@ -95,14 +95,23 @@ pub async fn sign_in(
     let app2 = app.clone();
     let ip2 = ip.clone();
     // Argon2 is deliberately slow: keep it off the async workers.
-    let result = tokio::task::spawn_blocking(move || app2.auth.lock().unwrap().sign_in(&body.password, body.pair_code.as_deref(), &name, &ip2)).await;
+    let result =
+        tokio::task::spawn_blocking(move || app2.auth.lock().unwrap().sign_in(&body.password, body.pair_code.as_deref(), &name, &ip2))
+            .await;
     let secure = is_https(https, &peer, &headers);
     match result {
-        Ok(SignIn::Approved(c)) => ([(header::SET_COOKIE, set_cookie(&c, secure, SESSION_DAYS * 86400))], Json(json!({ "status": "approved" }))).into_response(),
+        Ok(SignIn::Approved(c)) => {
+            ([(header::SET_COOKIE, set_cookie(&c, secure, SESSION_DAYS * 86400))], Json(json!({ "status": "approved" }))).into_response()
+        }
         Ok(SignIn::Pending(c)) => {
             let id = c.split('.').next().unwrap_or_default().to_string();
             tracing::info!(%ip, device = %id, "new device waiting for approval: run `kl devices approve {id}`");
-            (StatusCode::ACCEPTED, [(header::SET_COOKIE, set_cookie(&c, secure, SESSION_DAYS * 86400))], Json(json!({ "status": "pending", "device": id }))).into_response()
+            (
+                StatusCode::ACCEPTED,
+                [(header::SET_COOKIE, set_cookie(&c, secure, SESSION_DAYS * 86400))],
+                Json(json!({ "status": "pending", "device": id })),
+            )
+                .into_response()
         }
         Ok(SignIn::BadPassword) => {
             tracing::warn!(%ip, "wrong password");
@@ -116,7 +125,9 @@ pub async fn sign_in(
 
 fn device_name(headers: &HeaderMap) -> String {
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
-    for (needle, name) in [("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Macintosh", "Mac"), ("Linux", "Linux"), ("Windows", "Windows")] {
+    for (needle, name) in
+        [("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Macintosh", "Mac"), ("Linux", "Linux"), ("Windows", "Windows")]
+    {
         if ua.contains(needle) {
             return name.to_string();
         }
@@ -124,7 +135,12 @@ fn device_name(headers: &HeaderMap) -> String {
     "Browser".into()
 }
 
-pub async fn sign_out(State(app): State<AppState>, Extension(https): Extension<Https>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
+pub async fn sign_out(
+    State(app): State<AppState>,
+    Extension(https): Extension<Https>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
     let ip = client_ip(&peer, &headers);
     let mut auth = app.auth.lock().unwrap();
     if let Some(d) = cookie_value(&headers).and_then(|c| auth.device(&c, &ip)) {
@@ -146,7 +162,12 @@ pub async fn sessions(State(app): State<AppState>, Authed(_): Authed, Query(q): 
     Json(json!({ "v": snap.version, "scannedAt": snap.scanned_at, "sessions": snap.sessions })).into_response()
 }
 
-pub async fn session_detail(State(app): State<AppState>, Authed(_): Authed, Path(id): Path<String>, Query(q): Query<VersionQuery>) -> Response {
+pub async fn session_detail(
+    State(app): State<AppState>,
+    Authed(_): Authed,
+    Path(id): Path<String>,
+    Query(q): Query<VersionQuery>,
+) -> Response {
     let Some(session) = app.session(&id) else { return err(StatusCode::NOT_FOUND, "no such session") };
     let s2 = session.clone();
     let messages = tokio::task::spawn_blocking(move || kl_parsers::messages(&s2)).await.unwrap_or_default();

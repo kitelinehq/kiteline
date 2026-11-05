@@ -7,7 +7,11 @@ use crate::proc::ProcInfo;
 
 fn clock_ticks() -> u64 {
     let t = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    if t > 0 { t as u64 } else { 100 }
+    if t > 0 {
+        t as u64
+    } else {
+        100
+    }
 }
 
 fn boot_time() -> u64 {
@@ -68,7 +72,10 @@ pub fn processes() -> Vec<ProcInfo> {
 
 pub fn open_files(pid: i32) -> Vec<PathBuf> {
     let Ok(dir) = fs::read_dir(format!("/proc/{pid}/fd")) else { return vec![] };
-    dir.flatten().filter_map(|e| fs::read_link(e.path()).ok()).filter(|p| p.is_absolute() && !p.starts_with("/dev") && p.is_file()).collect()
+    dir.flatten()
+        .filter_map(|e| fs::read_link(e.path()).ok())
+        .filter(|p| p.is_absolute() && !p.starts_with("/dev") && p.is_file())
+        .collect()
 }
 
 #[cfg(test)]

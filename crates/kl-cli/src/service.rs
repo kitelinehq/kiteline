@@ -145,7 +145,11 @@ pub fn linger_enabled() -> Option<bool> {
 }
 
 pub fn installed(paths: &Paths) -> bool {
-    if cfg!(target_os = "macos") { plist_path(paths).exists() } else { unit_path(paths).exists() }
+    if cfg!(target_os = "macos") {
+        plist_path(paths).exists()
+    } else {
+        unit_path(paths).exists()
+    }
 }
 
 pub fn install(paths: &Paths, config: &Config, dry: bool) -> anyhow::Result<()> {
@@ -159,7 +163,10 @@ pub fn install(paths: &Paths, config: &Config, dry: bool) -> anyhow::Result<()> 
         anyhow::ensure!(run(dry, "launchctl", &["bootstrap", &target, &plist.display().to_string()])?, "launchctl bootstrap failed");
     } else {
         write(dry, &unit_path(paths), &systemd_unit(&bin, paths))?;
-        anyhow::ensure!(run(dry, "systemctl", &["--user", "daemon-reload"])?, "systemctl --user daemon-reload failed (is systemd running?)");
+        anyhow::ensure!(
+            run(dry, "systemctl", &["--user", "daemon-reload"])?,
+            "systemctl --user daemon-reload failed (is systemd running?)"
+        );
         anyhow::ensure!(run(dry, "systemctl", &["--user", "enable", "--now", UNIT])?, "systemctl --user enable failed");
         if linger_enabled() == Some(false) {
             let user = std::env::var("USER").unwrap_or_else(|_| "<you>".into());

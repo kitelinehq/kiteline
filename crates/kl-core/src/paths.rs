@@ -40,22 +40,46 @@ impl Paths {
         Ok(())
     }
 
-    pub fn config_file(&self) -> PathBuf { self.data.join("config.toml") }
-    pub fn settings_file(&self) -> PathBuf { self.data.join("settings.json") }
-    pub fn devices_file(&self) -> PathBuf { self.data.join("devices.json") }
-    pub fn tls_dir(&self) -> PathBuf { self.data.join("tls") }
-    pub fn logs(&self) -> PathBuf { self.data.join("logs") }
+    pub fn config_file(&self) -> PathBuf {
+        self.data.join("config.toml")
+    }
+    pub fn settings_file(&self) -> PathBuf {
+        self.data.join("settings.json")
+    }
+    pub fn devices_file(&self) -> PathBuf {
+        self.data.join("devices.json")
+    }
+    pub fn tls_dir(&self) -> PathBuf {
+        self.data.join("tls")
+    }
+    pub fn logs(&self) -> PathBuf {
+        self.data.join("logs")
+    }
     /// Written while `kl serve` runs: `{port, pid, startedAt}`; lets the CLI talk to the daemon.
-    pub fn runtime_file(&self) -> PathBuf { self.data.join("runtime.json") }
+    pub fn runtime_file(&self) -> PathBuf {
+        self.data.join("runtime.json")
+    }
     /// Stable copy of the binary that the service runs (spike 9: TCC keys bare binaries by real path).
-    pub fn service_bin(&self) -> PathBuf { self.data.join("bin").join("kiteline") }
+    pub fn service_bin(&self) -> PathBuf {
+        self.data.join("bin").join("kiteline")
+    }
 
     // Agent transcript roots.
-    pub fn claude_projects(&self) -> PathBuf { self.home.join(".claude/projects") }
-    pub fn claude_sessions(&self) -> PathBuf { self.home.join(".claude/sessions") }
-    pub fn codex_sessions(&self) -> PathBuf { self.home.join(".codex/sessions") }
-    pub fn gemini_tmp(&self) -> PathBuf { self.home.join(".gemini/tmp") }
-    pub fn pi_sessions(&self) -> PathBuf { self.home.join(".pi/agent/sessions") }
+    pub fn claude_projects(&self) -> PathBuf {
+        self.home.join(".claude/projects")
+    }
+    pub fn claude_sessions(&self) -> PathBuf {
+        self.home.join(".claude/sessions")
+    }
+    pub fn codex_sessions(&self) -> PathBuf {
+        self.home.join(".codex/sessions")
+    }
+    pub fn gemini_tmp(&self) -> PathBuf {
+        self.home.join(".gemini/tmp")
+    }
+    pub fn pi_sessions(&self) -> PathBuf {
+        self.home.join(".pi/agent/sessions")
+    }
 }
 
 fn default_data_dir(home: &Path) -> PathBuf {
@@ -76,7 +100,9 @@ pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-pub fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> { Ok(()) }
+pub fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

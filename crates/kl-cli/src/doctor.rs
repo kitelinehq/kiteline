@@ -54,9 +54,10 @@ pub fn run(paths: &Paths, config: &Config) -> bool {
     }
 
     println!("\nServer");
-    match crate::client::health(config.port) {
-        Ok(v) => r.pass(&format!("running on 127.0.0.1:{} (version {v})", config.port)),
-        Err(e) => r.warn(&format!("not running on port {} ({e})", config.port), "kl serve   (foreground)   or   kl install   (background)"),
+    let port = crate::client::Runtime::read(paths).map(|r| r.port).unwrap_or(config.port);
+    match crate::client::health(port) {
+        Ok(v) => r.pass(&format!("running on 127.0.0.1:{port} (version {v})")),
+        Err(e) => r.warn(&format!("not running on port {port} ({e})"), "kl serve   (foreground)   or   kl install   (background)"),
     }
     if crate::service::installed(paths) {
         r.pass("background service installed");
@@ -66,7 +67,10 @@ pub fn run(paths: &Paths, config: &Config) -> bool {
     #[cfg(target_os = "linux")]
     match crate::service::linger_enabled() {
         Some(true) => r.pass("lingering on (service runs without a login session)"),
-        Some(false) => r.warn("lingering off: the service stops at logout", &format!("sudo loginctl enable-linger {}", std::env::var("USER").unwrap_or_default())),
+        Some(false) => r.warn(
+            "lingering off: the service stops at logout",
+            &format!("sudo loginctl enable-linger {}", std::env::var("USER").unwrap_or_default()),
+        ),
         None => r.info("could not check lingering (no loginctl)"),
     }
 
@@ -91,8 +95,16 @@ pub fn run(paths: &Paths, config: &Config) -> bool {
         let all = snap.sessions.iter().filter(|s| s.harness == h).count();
         let live = snap.sessions.iter().filter(|s| s.harness == h && s.live_state != LiveState::History).count();
         let installed = kl_parsers::which(h.as_str());
-        let line = format!("{:<12} {} · {all} recent session(s), {live} running", h.display_name(), if installed { "installed" } else { "not on PATH" });
-        if all > 0 || installed { r.pass(&line) } else { r.info(&line) }
+        let line = format!(
+            "{:<12} {} · {all} recent session(s), {live} running",
+            h.display_name(),
+            if installed { "installed" } else { "not on PATH" }
+        );
+        if all > 0 || installed {
+            r.pass(&line)
+        } else {
+            r.info(&line)
+        }
     }
     let running = kl_platform::agent_processes().len();
     r.info(&format!("{running} agent process(es) running now"));

@@ -11,11 +11,9 @@ use crate::read::{head, json_lines, json_lines_with, tail};
 use crate::text::{clean, content_text, display_text, is_injected, is_title_prompt, last_model};
 use crate::{mtime, HEAD_BYTES, MESSAGES_BYTES, MESSAGE_LIMIT, TAIL_BYTES};
 
-static FILE_ID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$").unwrap());
+static FILE_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$").unwrap());
 static APPROVAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""approval_policy"\s*:\s*"([\w-]+)""#).unwrap());
-static SANDBOX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#""sandbox_policy"\s*:\s*(?:\{\s*"type"\s*:\s*)?"([\w-]+)""#).unwrap());
+static SANDBOX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""sandbox_policy"\s*:\s*(?:\{\s*"type"\s*:\s*)?"([\w-]+)""#).unwrap());
 
 fn message(row: &Value) -> Option<(&str, String)> {
     if row.get("type").and_then(Value::as_str) != Some("response_item") {
@@ -117,7 +115,11 @@ pub fn work_state(path: &Path) -> LiveState {
             }
         }
     }
-    if last == "started" { LiveState::Working } else { LiveState::Open }
+    if last == "started" {
+        LiveState::Working
+    } else {
+        LiveState::Open
+    }
 }
 
 #[cfg(test)]
@@ -170,7 +172,7 @@ mod tests {
     fn work_state_follows_last_turn_event() {
         let started = json!({"type":"event_msg","payload":{"type":"task_started"}});
         let done = json!({"type":"event_msg","payload":{"type":"task_complete"}});
-        let (_d, p) = file(&[started.clone()]);
+        let (_d, p) = file(std::slice::from_ref(&started));
         assert_eq!(work_state(&p), LiveState::Working);
         let (_d, p) = file(&[started, done]);
         assert_eq!(work_state(&p), LiveState::Open);

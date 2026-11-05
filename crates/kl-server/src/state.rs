@@ -64,7 +64,12 @@ impl App {
             let probe = LiveProbe::collect(&self.paths);
             apply_live_state(&mut sessions, &probe);
         }
-        tracing::debug!(sessions = sessions.len(), discovery_ms = t1.as_millis() as u64, probe_ms = (t0.elapsed() - t1).as_millis() as u64, "rescan");
+        tracing::debug!(
+            sessions = sessions.len(),
+            discovery_ms = t1.as_millis() as u64,
+            probe_ms = (t0.elapsed() - t1).as_millis() as u64,
+            "rescan"
+        );
         if std::env::var_os("KL_TIMING").is_some() {
             eprintln!("rescan: {} sessions, discovery {:?}, live probe {:?}", sessions.len(), t1, t0.elapsed() - t1);
         }

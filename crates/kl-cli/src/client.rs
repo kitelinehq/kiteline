@@ -40,6 +40,7 @@ pub fn health(port: u16) -> anyhow::Result<String> {
     let body = buf.split("\r\n\r\n").nth(1).unwrap_or("");
     // Body may be chunked; find the JSON object.
     let json = body.find('{').and_then(|a| body.rfind('}').map(|b| &body[a..=b])).unwrap_or("");
-    let v: serde_json::Value = serde_json::from_str(json).map_err(|_| anyhow::anyhow!("port {port} is in use by something that is not Kiteline"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(json).map_err(|_| anyhow::anyhow!("port {port} is in use by something that is not Kiteline"))?;
     Ok(v["version"].as_str().unwrap_or("?").to_string())
 }

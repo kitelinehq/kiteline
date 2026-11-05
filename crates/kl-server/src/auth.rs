@@ -206,7 +206,12 @@ pub enum SignIn {
 
 impl AuthState {
     pub fn new(paths: &Paths) -> Self {
-        AuthState { files: AuthFiles::new(paths), settings: (None, Settings::default()), devices: (None, DevicesFile::default()), limiter: RateLimiter::default() }
+        AuthState {
+            files: AuthFiles::new(paths),
+            settings: (None, Settings::default()),
+            devices: (None, DevicesFile::default()),
+            limiter: RateLimiter::default(),
+        }
     }
 
     fn refresh(&mut self) {
@@ -259,7 +264,11 @@ impl AuthState {
         });
         self.save_devices();
         let cookie = format!("{id}.{secret}");
-        if approved { SignIn::Approved(cookie) } else { SignIn::Pending(cookie) }
+        if approved {
+            SignIn::Approved(cookie)
+        } else {
+            SignIn::Pending(cookie)
+        }
     }
 
     /// Device for a cookie value, if the secret matches and it has not expired.

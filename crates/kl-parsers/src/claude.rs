@@ -49,7 +49,11 @@ pub fn record(path: &Path) -> Option<Session> {
     let str_field = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
     let last_of = |kind: &str, field: &str| {
         // Head then tail, in file order; the last one written wins.
-        rows.iter().chain(tail_rows.iter()).filter(|r| r.get("type").and_then(Value::as_str) == Some(kind)).filter_map(|r| str_field(r, field)).last()
+        rows.iter()
+            .chain(tail_rows.iter())
+            .filter(|r| r.get("type").and_then(Value::as_str) == Some(kind))
+            .filter_map(|r| str_field(r, field))
+            .next_back()
     };
     let custom = last_of("custom-title", "customTitle");
     let ai = last_of("ai-title", "aiTitle");
@@ -71,8 +75,7 @@ pub fn record(path: &Path) -> Option<Session> {
         .iter()
         .filter(|r| is_main_row(r, "user"))
         .map(user_text)
-        .filter(|t| !t.trim().is_empty() && !is_injected(t))
-        .last()
+        .rfind(|t| !t.trim().is_empty() && !is_injected(t))
         .map(|t| clean(&t, 260))
         .unwrap_or_default();
     s.cwd = cwd;

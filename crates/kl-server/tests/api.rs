@@ -34,8 +34,7 @@ fn env() -> Env {
         json!({"type":"assistant","sessionId":"abc","timestamp":"2026-11-05T10:00:05Z","message":{"role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"All **green** now."}]}}),
     ];
     fs::write(project.join("abc.jsonl"), rows.iter().map(|r| r.to_string() + "\n").collect::<String>()).unwrap();
-    let mut config = Config::default();
-    config.history_days = 0;
+    let config = Config { history_days: 0, ..Config::default() };
     let mut app = App::new(paths.clone(), config);
     {
         let a = Arc::get_mut(&mut app).unwrap();

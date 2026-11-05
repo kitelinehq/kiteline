@@ -66,9 +66,16 @@ fn ext_is(p: &Path, ext: &str) -> bool {
 pub fn transcript_files(paths: &Paths, harness: Harness) -> Vec<PathBuf> {
     let mut out = Vec::new();
     match harness {
-        Harness::Claude => walk(&paths.claude_projects(), 3, &|p| ext_is(p, "jsonl") && !p.components().any(|c| c.as_os_str() == "subagents"), &mut out),
+        Harness::Claude => {
+            walk(&paths.claude_projects(), 3, &|p| ext_is(p, "jsonl") && !p.components().any(|c| c.as_os_str() == "subagents"), &mut out)
+        }
         Harness::Codex => walk(&paths.codex_sessions(), 5, &|p| ext_is(p, "jsonl"), &mut out),
-        Harness::Gemini => walk(&paths.gemini_tmp(), 4, &|p| ext_is(p, "json") && p.parent().and_then(|d| d.file_name()) == Some("chats".as_ref()), &mut out),
+        Harness::Gemini => walk(
+            &paths.gemini_tmp(),
+            4,
+            &|p| ext_is(p, "json") && p.parent().and_then(|d| d.file_name()) == Some("chats".as_ref()),
+            &mut out,
+        ),
         Harness::Pi => walk(&paths.pi_sessions(), 3, &|p| ext_is(p, "jsonl"), &mut out),
         Harness::Opencode => {}
     }
@@ -120,7 +127,15 @@ pub struct Discovery {
 impl Discovery {
     pub fn new(paths: Paths) -> Self {
         let opencode_enabled = which("opencode");
-        Discovery { paths, cache: HashMap::new(), opencode: None, opencode_ttl: Duration::from_secs(60), opencode_enabled, max_age: None, opencode_job: None }
+        Discovery {
+            paths,
+            cache: HashMap::new(),
+            opencode: None,
+            opencode_ttl: Duration::from_secs(60),
+            opencode_enabled,
+            max_age: None,
+            opencode_job: None,
+        }
     }
 
     pub fn paths(&self) -> &Paths {
@@ -170,7 +185,7 @@ impl Discovery {
             sessions.extend(self.opencode_sessions());
         }
         // Same native id can appear twice (e.g. a resumed Claude session copied into a new file): keep newest.
-        sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
         let mut ids = std::collections::HashSet::new();
         sessions.retain(|s| ids.insert(s.id.clone()));
         sessions
@@ -220,8 +235,13 @@ mod tests {
         let claude_dir = home.path().join(".claude/projects/-work-app");
         fs::create_dir_all(claude_dir.join("abc/subagents")).unwrap();
         let mut f = fs::File::create(claude_dir.join("abc.jsonl")).unwrap();
-        writeln!(f, r#"{{"type":"user","sessionId":"abc","cwd":"/work/app","message":{{"content":"Make the tests pass please"}}}}"#).unwrap();
-        fs::write(claude_dir.join("abc/subagents/agent-1.jsonl"), r#"{"type":"user","sessionId":"sub","cwd":"/x","message":{"content":"subagent work here"}}"#).unwrap();
+        writeln!(f, r#"{{"type":"user","sessionId":"abc","cwd":"/work/app","message":{{"content":"Make the tests pass please"}}}}"#)
+            .unwrap();
+        fs::write(
+            claude_dir.join("abc/subagents/agent-1.jsonl"),
+            r#"{"type":"user","sessionId":"sub","cwd":"/x","message":{"content":"subagent work here"}}"#,
+        )
+        .unwrap();
         let codex_dir = home.path().join(".codex/sessions/2026/11/05");
         fs::create_dir_all(&codex_dir).unwrap();
         fs::write(

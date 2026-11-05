@@ -11,8 +11,7 @@ use crate::paths::set_mode;
 /// Read a JSON file; a missing file yields `T::default()`.
 pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> anyhow::Result<T> {
     match fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)
-            .map_err(|e| anyhow::anyhow!("{} is not valid JSON: {e}", path.display()))?),
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).map_err(|e| anyhow::anyhow!("{} is not valid JSON: {e}", path.display()))?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(e.into()),
     }

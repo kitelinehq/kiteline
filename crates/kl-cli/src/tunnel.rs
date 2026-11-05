@@ -21,7 +21,10 @@ pub fn find_url(line: &str) -> Option<String> {
 }
 
 pub async fn start(port: u16) -> anyhow::Result<Tunnel> {
-    anyhow::ensure!(kl_parsers::which("cloudflared"), "cloudflared not found. Install it (brew install cloudflared) or use Tailscale; see `kl doctor`");
+    anyhow::ensure!(
+        kl_parsers::which("cloudflared"),
+        "cloudflared not found. Install it (brew install cloudflared) or use Tailscale; see `kl doctor`"
+    );
     let mut child = Command::new("cloudflared")
         .args(["tunnel", "--no-autoupdate", "--url", &format!("http://127.0.0.1:{port}")])
         .stdin(Stdio::null())

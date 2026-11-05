@@ -8,8 +8,16 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 /// Headers a proxy or tunnel adds. Their presence means the request did not come from a local browser.
-const FORWARD_HEADERS: &[&str] =
-    &["cf-connecting-ip", "cf-ray", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded", "x-real-ip", "tailscale-user-login"];
+const FORWARD_HEADERS: &[&str] = &[
+    "cf-connecting-ip",
+    "cf-ray",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "forwarded",
+    "x-real-ip",
+    "tailscale-user-login",
+];
 
 pub fn is_forwarded(headers: &HeaderMap) -> bool {
     FORWARD_HEADERS.iter().any(|h| headers.contains_key(*h))
@@ -24,7 +32,9 @@ pub fn is_direct_local(peer: &SocketAddr, headers: &HeaderMap) -> bool {
 pub fn client_ip(peer: &SocketAddr, headers: &HeaderMap) -> String {
     if peer.ip().is_loopback() {
         let hv = |h: &str| headers.get(h).and_then(|v| v.to_str().ok()).map(str::to_string);
-        if let Some(ip) = hv("cf-connecting-ip").or_else(|| hv("x-forwarded-for").and_then(|v| v.split(',').next().map(|s| s.trim().to_string()))) {
+        if let Some(ip) =
+            hv("cf-connecting-ip").or_else(|| hv("x-forwarded-for").and_then(|v| v.split(',').next().map(|s| s.trim().to_string())))
+        {
             if ip.parse::<IpAddr>().is_ok() {
                 return ip;
             }
