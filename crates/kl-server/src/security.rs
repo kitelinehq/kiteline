@@ -1,0 +1,106 @@
+//! Request classification and response hardening.
+
+use std::net::{IpAddr, SocketAddr};
+
+use axum::extract::{ConnectInfo, Request};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+
+/// Headers a proxy or tunnel adds. Their presence means the request did not come from a local browser.
+const FORWARD_HEADERS: &[&str] =
+    &["cf-connecting-ip", "cf-ray", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded", "x-real-ip", "tailscale-user-login"];
+
+pub fn is_forwarded(headers: &HeaderMap) -> bool {
+    FORWARD_HEADERS.iter().any(|h| headers.contains_key(*h))
+}
+
+/// Typed on this machine: loopback socket and no proxy headers.
+pub fn is_direct_local(peer: &SocketAddr, headers: &HeaderMap) -> bool {
+    peer.ip().is_loopback() && !is_forwarded(headers)
+}
+
+/// Client IP; proxy headers are trusted only when the socket is loopback (our own tunnel).
+pub fn client_ip(peer: &SocketAddr, headers: &HeaderMap) -> String {
+    if peer.ip().is_loopback() {
+        let hv = |h: &str| headers.get(h).and_then(|v| v.to_str().ok()).map(str::to_string);
+        if let Some(ip) = hv("cf-connecting-ip").or_else(|| hv("x-forwarded-for").and_then(|v| v.split(',').next().map(|s| s.trim().to_string()))) {
+            if ip.parse::<IpAddr>().is_ok() {
+                return ip;
+            }
+        }
+    }
+    peer.ip().to_string()
+}
+
+/// Request arrived over HTTPS (our TLS listener, or a tunnel that says so).
+#[derive(Clone, Copy, Debug)]
+pub struct Https(pub bool);
+
+pub fn is_https(req_https: Https, peer: &SocketAddr, headers: &HeaderMap) -> bool {
+    req_https.0 || (peer.ip().is_loopback() && headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https"))
+}
+
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; \
+manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
+/// Security headers on every response; `no-store` on the API.
+pub async fn harden(req: Request, next: Next) -> Response {
+    let api = req.uri().path().starts_with("/api/");
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert("permissions-policy", HeaderValue::from_static("camera=(), microphone=(), geolocation=()"));
+    h.insert("cross-origin-opener-policy", HeaderValue::from_static("same-origin"));
+    h.insert("x-kiteline-version", HeaderValue::from_static(kl_core::VERSION));
+    if api {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    res
+}
+
+/// Cross-site requests to the API are refused: `Origin` must be absent or match `Host`.
+pub async fn same_origin(req: Request, next: Next) -> Response {
+    if req.uri().path().starts_with("/api/") {
+        if let Some(origin) = req.headers().get(header::ORIGIN) {
+            let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+            let origin_host = origin.to_str().ok().and_then(|o| o.split_once("://").map(|(_, rest)| rest.trim_end_matches('/')));
+            if origin_host != Some(host) || host.is_empty() {
+                return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"error": "cross-origin request refused"}))).into_response();
+            }
+        } else if req.method() != Method::GET && req.method() != Method::HEAD {
+            // Browsers always send Origin on POST/DELETE; scripts without it must still be same-site.
+            let site = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok());
+            if matches!(site, Some("cross-site") | Some("same-site")) {
+                return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"error": "cross-site request refused"}))).into_response();
+            }
+        }
+    }
+    next.run(req).await
+}
+
+/// Peer address, falling back to a non-loopback placeholder when unknown (never "trusted").
+pub fn peer_of(ci: Option<&ConnectInfo<SocketAddr>>) -> SocketAddr {
+    ci.map(|c| c.0).unwrap_or_else(|| SocketAddr::from(([192, 0, 2, 1], 0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_vs_tunnel() {
+        let lo: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.9:5000".parse().unwrap();
+        let mut h = HeaderMap::new();
+        assert!(is_direct_local(&lo, &h));
+        assert!(!is_direct_local(&lan, &h));
+        h.insert("cf-connecting-ip", "8.8.8.8".parse().unwrap());
+        assert!(!is_direct_local(&lo, &h), "tunnel traffic also arrives on loopback");
+        assert_eq!(client_ip(&lo, &h), "8.8.8.8");
+        assert_eq!(client_ip(&lan, &h), "192.168.1.9", "proxy headers from non-loopback are ignored");
+    }
+}

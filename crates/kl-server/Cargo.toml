@@ -1,7 +1,38 @@
 [package]
 name = "kl-server"
+description = "Kiteline HTTP server: auth, device pairing, session API, live updates, embedded web app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
+kl-core.workspace = true
+kl-parsers.workspace = true
+kl-platform.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+axum.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+axum-server.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+argon2.workspace = true
+rand.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+rust-embed.workspace = true
+mime_guess.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower = { workspace = true, features = ["util"] }
+http-body-util = "0.1"
