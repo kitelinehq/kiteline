@@ -151,6 +151,11 @@ pub fn username() -> String {
 }
 
 pub fn linger_enabled() -> Option<bool> {
+    // systemd keeps one flag file per lingering user; works without a login session.
+    let dir = Path::new("/var/lib/systemd/linger");
+    if dir.is_dir() {
+        return Some(dir.join(username()).exists());
+    }
     let out = Command::new("loginctl").args(["show-user", &uid().to_string(), "-p", "Linger", "--value"]).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim() == "yes")
 }
