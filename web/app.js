@@ -136,6 +136,7 @@ async function signOut() {
   await api('/api/auth/logout', { method: 'POST', body: '{}' });
   app.me = null;
   if (app.events) { app.events.close(); app.events = null; }
+  if (app.poll) { clearInterval(app.poll); app.poll = null; }
   boot();
 }
 
@@ -267,13 +268,28 @@ function route() {
 }
 
 // ---------- Live updates ----------
+// Some tunnels (Cloudflare quick tunnels) hold back event streams. If no event arrives within
+// a few seconds, fall back to polling the versioned endpoints (cheap: unchanged → {same:true}).
+function startPolling() {
+  if (app.poll) return;
+  app.poll = setInterval(() => {
+    if (document.visibilityState !== 'visible' || !app.me) return;
+    loadSessions();
+    if (app.view === 'detail') loadDetail(false);
+  }, 3000);
+}
+
 function listen() {
   if (app.events) return;
   const es = new EventSource('/api/events');
   app.events = es;
+  app.gotEvent = false;
+  setTimeout(() => { if (!app.gotEvent) startPolling(); }, 6000);
   es.addEventListener('open', () => setConn(''));
   es.addEventListener('sessions', e => {
     setConn('');
+    app.gotEvent = true;
+    if (app.poll) { clearInterval(app.poll); app.poll = null; }
     if (e.data !== app.v) loadSessions().then(() => app.view === 'detail' && loadDetail(false));
   });
   es.addEventListener('error', () => {

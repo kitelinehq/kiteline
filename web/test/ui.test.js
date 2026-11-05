@@ -163,6 +163,13 @@ try {
     doc.querySelector('form').dispatchEvent(new dom.window.Event('submit', { cancelable: true }));
     await until(() => doc.querySelectorAll('.item').length === 2, 'list without approval', 8000);
   });
+
+  await step('no SSE events (tunnel buffering) → polling still updates the list', async () => {
+    // This page's EventSource stub never emits; after 6 s the app must poll.
+    const f = path.join(root, 'home/.claude/projects/-work-app/abc.jsonl');
+    fs.appendFileSync(f, JSON.stringify({ type: 'user', sessionId: 'abc', timestamp: '2026-11-05T10:02:00Z', message: { role: 'user', content: 'polled update arrives' } }) + '\n');
+    await until(() => /polled update arrives/.test(doc.body.textContent), 'polled update', 20000);
+  });
 } finally {
   server.kill('SIGTERM');
   await sleep(300);
