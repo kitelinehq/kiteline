@@ -40,9 +40,13 @@ pub fn version_of<T: serde::Serialize>(value: &T) -> String {
 impl App {
     pub fn new(paths: Paths, config: Config) -> Arc<Self> {
         let (changes, _) = broadcast::channel(16);
+        let mut discovery = Discovery::new(paths.clone());
+        if config.history_days > 0 {
+            discovery.max_age = Some(Duration::from_secs(config.history_days as u64 * 86_400));
+        }
         Arc::new(App {
             auth: Mutex::new(AuthState::new(&paths)),
-            discovery: Mutex::new(Discovery::new(paths.clone())),
+            discovery: Mutex::new(discovery),
             paths,
             config,
             snapshot: RwLock::new(Snapshot::default()),
@@ -53,10 +57,16 @@ impl App {
 
     /// One discovery + live-state pass (blocking: run on a blocking thread).
     pub fn rescan(&self) -> bool {
+        let t0 = std::time::Instant::now();
         let mut sessions = self.discovery.lock().unwrap().scan();
+        let t1 = t0.elapsed();
         if self.probe_processes {
             let probe = LiveProbe::collect(&self.paths);
             apply_live_state(&mut sessions, &probe);
+        }
+        tracing::debug!(sessions = sessions.len(), discovery_ms = t1.as_millis() as u64, probe_ms = (t0.elapsed() - t1).as_millis() as u64, "rescan");
+        if std::env::var_os("KL_TIMING").is_some() {
+            eprintln!("rescan: {} sessions, discovery {:?}, live probe {:?}", sessions.len(), t1, t0.elapsed() - t1);
         }
         if self.config.history_days > 0 {
             let cutoff = Utc::now() - chrono::Duration::days(self.config.history_days as i64);
@@ -76,6 +86,13 @@ impl App {
             let _ = self.changes.send(version);
         }
         changed
+    }
+
+    /// Rescan, wait for slow background sources (OpenCode), rescan again (cache hits). For one-shot CLI use.
+    pub fn rescan_settled(&self) {
+        self.rescan();
+        self.discovery.lock().unwrap().settle();
+        self.rescan();
     }
 
     pub fn session(&self, id: &str) -> Option<Session> {

@@ -1,1 +1,31 @@
-<!doctype html><title>Kiteline</title>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Kiteline</title>
+<meta name="description" content="Your coding agents, from your phone">
+<meta name="theme-color" content="#0f2a47">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Kiteline">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<link rel="stylesheet" href="/styles.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="bar" id="bar">
+  <button class="icon-btn" id="back" aria-label="Back" hidden>‹</button>
+  <h1 id="title">Kiteline</h1>
+  <span class="conn" id="conn" role="status" aria-live="polite"></span>
+  <button class="icon-btn" id="menu" aria-label="Settings" hidden>⋯</button>
+</header>
+<main id="main" tabindex="-1">
+  <p class="muted center pad">Loading…</p>
+</main>
+<noscript><p class="pad">Kiteline needs JavaScript.</p></noscript>
+</body>
+</html>

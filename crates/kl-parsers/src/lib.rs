@@ -112,46 +112,94 @@ pub struct Discovery {
     opencode_ttl: Duration,
     /// Set to false in tests or when OpenCode is not installed.
     pub opencode_enabled: bool,
+    /// Skip transcripts not modified within this long (not parsed at all).
+    pub max_age: Option<Duration>,
+    opencode_job: Option<std::thread::JoinHandle<Vec<Session>>>,
 }
 
 impl Discovery {
     pub fn new(paths: Paths) -> Self {
         let opencode_enabled = which("opencode");
-        Discovery { paths, cache: HashMap::new(), opencode: None, opencode_ttl: Duration::from_secs(60), opencode_enabled }
+        Discovery { paths, cache: HashMap::new(), opencode: None, opencode_ttl: Duration::from_secs(60), opencode_enabled, max_age: None, opencode_job: None }
     }
 
     pub fn paths(&self) -> &Paths {
         &self.paths
     }
 
-    /// All sessions, newest first. Only files whose `(mtime, size)` changed are re-parsed.
+    /// All sessions, newest first. Only files whose `(mtime, size)` changed are re-parsed,
+    /// in parallel. OpenCode's list (its CLI takes seconds) refreshes in the background.
     pub fn scan(&mut self) -> Vec<Session> {
-        let mut seen = HashMap::new();
+        let cutoff = self.max_age.and_then(|a| SystemTime::now().checked_sub(a));
+        let mut seen: HashMap<PathBuf, Cached> = HashMap::new();
+        let mut todo: Vec<(Harness, PathBuf, SystemTime, u64)> = Vec::new();
         for harness in [Harness::Claude, Harness::Codex, Harness::Gemini, Harness::Pi] {
             for file in transcript_files(&self.paths, harness) {
                 let Ok(meta) = fs::metadata(&file) else { continue };
                 let (modified, size) = (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len());
-                let entry = match self.cache.get(&file) {
-                    Some(c) if c.modified == modified && c.size == size => c.clone(),
-                    _ => Cached { modified, size, session: parse(harness, &file) },
-                };
-                seen.insert(file, entry);
+                if cutoff.is_some_and(|c| modified < c) {
+                    continue;
+                }
+                match self.cache.get(&file) {
+                    Some(c) if c.modified == modified && c.size == size => {
+                        seen.insert(file, c.clone());
+                    }
+                    _ => todo.push((harness, file, modified, size)),
+                }
             }
         }
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
+        let chunk = todo.len().div_ceil(threads).max(1);
+        let parsed: Vec<(PathBuf, Cached)> = std::thread::scope(|sc| {
+            let handles: Vec<_> = todo
+                .chunks(chunk)
+                .map(|part| {
+                    sc.spawn(move || {
+                        part.iter()
+                            .map(|(h, f, m, sz)| (f.clone(), Cached { modified: *m, size: *sz, session: parse(*h, f) }))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        });
+        seen.extend(parsed);
         self.cache = seen;
         let mut sessions: Vec<Session> = self.cache.values().filter_map(|c| c.session.clone()).collect();
         if self.opencode_enabled {
-            let fresh = matches!(&self.opencode, Some((at, _)) if at.elapsed() < self.opencode_ttl);
-            if !fresh {
-                self.opencode = Some((Instant::now(), opencode::list()));
-            }
-            sessions.extend(self.opencode.as_ref().map(|(_, s)| s.clone()).unwrap_or_default());
+            sessions.extend(self.opencode_sessions());
         }
         // Same native id can appear twice (e.g. a resumed Claude session copied into a new file): keep newest.
         sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         let mut ids = std::collections::HashSet::new();
         sessions.retain(|s| ids.insert(s.id.clone()));
         sessions
+    }
+
+    /// Last OpenCode list; starts a background refresh when stale (never blocks a scan).
+    fn opencode_sessions(&mut self) -> Vec<Session> {
+        let stale = !matches!(&self.opencode, Some((at, _)) if at.elapsed() < self.opencode_ttl);
+        if stale && self.opencode_job.as_ref().is_none_or(|j| j.is_finished()) {
+            if let Some(job) = self.opencode_job.take() {
+                if let Ok(list) = job.join() {
+                    self.opencode = Some((Instant::now(), list));
+                }
+            }
+            let still_stale = !matches!(&self.opencode, Some((at, _)) if at.elapsed() < self.opencode_ttl);
+            if still_stale {
+                self.opencode_job = Some(std::thread::spawn(opencode::list));
+            }
+        }
+        self.opencode.as_ref().map(|(_, s)| s.clone()).unwrap_or_default()
+    }
+
+    /// Wait for a pending OpenCode refresh (one-shot CLI commands).
+    pub fn settle(&mut self) {
+        if let Some(job) = self.opencode_job.take() {
+            if let Ok(list) = job.join() {
+                self.opencode = Some((Instant::now(), list));
+            }
+        }
     }
 }
 

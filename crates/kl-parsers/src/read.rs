@@ -38,6 +38,11 @@ pub fn tail(path: &Path, bytes: u64) -> io::Result<String> {
     Ok(String::from_utf8_lossy(slice).into_owned())
 }
 
+/// Like [`json_lines`] but only parses lines containing one of `needles` (cheap prefilter).
+pub fn json_lines_with<'a>(text: &'a str, needles: &'a [&'a str]) -> impl Iterator<Item = Value> + 'a {
+    text.lines().filter(move |l| needles.iter().any(|n| l.contains(n))).filter_map(|l| serde_json::from_str(l).ok())
+}
+
 /// Parse each line as JSON; skip blank and broken lines (a live file may end mid-write).
 pub fn json_lines(text: &str) -> impl Iterator<Item = Value> + '_ {
     text.lines().filter(|l| !l.trim().is_empty()).filter_map(|l| serde_json::from_str(l).ok())

@@ -5,7 +5,7 @@ use std::path::Path;
 use kl_core::{Harness, Message, Permissions, Role, Session};
 use serde_json::Value;
 
-use crate::read::{head, json_lines, tail};
+use crate::read::{head, json_lines, json_lines_with, tail};
 use crate::text::{clean, content_text, display_text, is_injected, is_title_prompt, last_model, slash_command};
 use crate::{mtime, HEAD_BYTES, MESSAGES_BYTES, MESSAGE_LIMIT, TAIL_BYTES};
 
@@ -41,8 +41,9 @@ pub fn permissions(text: &str) -> Permissions {
 pub fn record(path: &Path) -> Option<Session> {
     let head_text = head(path, HEAD_BYTES).ok()?;
     let tail_text = tail(path, TAIL_BYTES).ok()?;
-    let rows: Vec<Value> = json_lines(&head_text).collect();
-    let tail_rows: Vec<Value> = json_lines(&tail_text).collect();
+    const NEEDLES: &[&str] = &["\"user\"", "-title\"", "\"cwd\""];
+    let rows: Vec<Value> = json_lines_with(&head_text, NEEDLES).collect();
+    let tail_rows: Vec<Value> = json_lines_with(&tail_text, NEEDLES).collect();
 
     let first = rows.iter().find(|r| is_main_row(r, "user") && is_title_prompt(&user_text(r)));
     let str_field = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);

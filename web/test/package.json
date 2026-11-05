@@ -1,0 +1,11 @@
+{
+  "name": "kiteline-web-test",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node ui.test.js"
+  },
+  "dependencies": {
+    "jsdom": "^25.0.1"
+  }
+}

@@ -7,7 +7,7 @@ use kl_core::{Harness, LiveState, Message, Permissions, Role, Session};
 use regex::Regex;
 use serde_json::Value;
 
-use crate::read::{head, json_lines, tail};
+use crate::read::{head, json_lines, json_lines_with, tail};
 use crate::text::{clean, content_text, display_text, is_injected, is_title_prompt, last_model};
 use crate::{mtime, HEAD_BYTES, MESSAGES_BYTES, MESSAGE_LIMIT, TAIL_BYTES};
 
@@ -47,7 +47,7 @@ pub fn native_id(path: &Path) -> Option<String> {
 
 pub fn record(path: &Path) -> Option<Session> {
     let head_text = head(path, HEAD_BYTES).ok()?;
-    let rows: Vec<Value> = json_lines(&head_text).collect();
+    let rows: Vec<Value> = json_lines_with(&head_text, &["session_meta", "\"user\""]).collect();
     let meta = rows.iter().find(|r| r.get("type").and_then(Value::as_str) == Some("session_meta")).and_then(|r| r.get("payload"));
     let meta_str = |k: &str| meta.and_then(|m| m.get(k)).and_then(Value::as_str).map(str::to_string);
     let id = native_id(path).or_else(|| meta_str("id")).or_else(|| meta_str("session_id"))?;
@@ -56,10 +56,13 @@ pub fn record(path: &Path) -> Option<Session> {
     let prompts: Vec<String> =
         rows.iter().filter_map(message).filter(|(r, _)| *r == "user").map(|(_, t)| t).filter(|t| is_title_prompt(t)).collect();
     let tail_text = tail(path, TAIL_BYTES).ok()?;
-    let last = json_lines(&tail_text)
+    let last = tail_text
+        .lines()
+        .rev()
+        .filter(|l| l.contains("\"user\""))
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter_map(|r| message(&r).filter(|(role, _)| *role == "user").map(|(_, t)| t))
-        .filter(|t| !t.trim().is_empty() && !is_injected(t))
-        .last();
+        .find(|t| !t.trim().is_empty() && !is_injected(t));
 
     let mut s = Session::new(Harness::Codex, id, mtime(path)?);
     s.title = prompts.iter().find(|t| !t.contains("AGENTS.md")).or(prompts.first()).map(|t| clean(t, 220)).unwrap_or_default();
