@@ -138,9 +138,20 @@ fn copy_binary(dry: bool, paths: &Paths) -> anyhow::Result<PathBuf> {
     Ok(dst)
 }
 
+/// Login name of the current user (from the password database; `$USER` is often unset in
+/// services, containers and `sudo -u`).
+pub fn username() -> String {
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if !pw.is_null() && !(*pw).pw_name.is_null() {
+            return std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy().into_owned();
+        }
+    }
+    std::env::var("USER").unwrap_or_else(|_| "<you>".into())
+}
+
 pub fn linger_enabled() -> Option<bool> {
-    let user = std::env::var("USER").ok()?;
-    let out = Command::new("loginctl").args(["show-user", &user, "-p", "Linger", "--value"]).output().ok()?;
+    let out = Command::new("loginctl").args(["show-user", &uid().to_string(), "-p", "Linger", "--value"]).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim() == "yes")
 }
 
@@ -169,7 +180,7 @@ pub fn install(paths: &Paths, config: &Config, dry: bool) -> anyhow::Result<()> 
         );
         anyhow::ensure!(run(dry, "systemctl", &["--user", "enable", "--now", UNIT])?, "systemctl --user enable failed");
         if linger_enabled() == Some(false) {
-            let user = std::env::var("USER").unwrap_or_else(|_| "<you>".into());
+            let user = username();
             println!(
                 "\n! Lingering is off: the service stops when you log out and will not start at boot.\n  Turn it on once (needs sudo):  sudo loginctl enable-linger {user}"
             );

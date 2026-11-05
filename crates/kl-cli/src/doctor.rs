@@ -69,7 +69,7 @@ pub fn run(paths: &Paths, config: &Config) -> bool {
         Some(true) => r.pass("lingering on (service runs without a login session)"),
         Some(false) => r.warn(
             "lingering off: the service stops at logout",
-            &format!("sudo loginctl enable-linger {}", std::env::var("USER").unwrap_or_default()),
+            &format!("sudo loginctl enable-linger {}", crate::service::username()),
         ),
         None => r.info("could not check lingering (no loginctl)"),
     }
