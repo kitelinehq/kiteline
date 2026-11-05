@@ -1,0 +1,67 @@
+//! User-editable `config.toml`.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_PORT: u16 = 4390;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Port for the local HTTP listener (127.0.0.1). Tunnels and Tailscale Serve point here.
+    pub port: u16,
+    /// Also listen on all interfaces with HTTPS (self-signed cert) on `lan_port`.
+    pub lan: bool,
+    pub lan_port: u16,
+    /// Seconds between session rescans for live updates.
+    pub scan_interval_secs: u64,
+    /// Hide sessions not updated for this many days (0 = show all).
+    pub history_days: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { port: DEFAULT_PORT, lan: false, lan_port: DEFAULT_PORT + 1, scan_interval_secs: 3, history_days: 30 }
+    }
+}
+
+impl Config {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        match fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        crate::store::write_atomic(path, toml::to_string_pretty(self)?.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_file_gives_defaults_and_partial_file_merges() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("config.toml");
+        assert_eq!(Config::load(&p).unwrap(), Config::default());
+        fs::write(&p, "port = 5000\n").unwrap();
+        let c = Config::load(&p).unwrap();
+        assert_eq!(c.port, 5000);
+        assert_eq!(c.history_days, 30);
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("config.toml");
+        fs::write(&p, "prot = 5000\n").unwrap();
+        assert!(Config::load(&p).is_err());
+    }
+}

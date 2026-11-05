@@ -1,0 +1,7 @@
+/target
+# Local spike folders are not part of the repository
+/spikes/
+/node_modules
+/web/test/node_modules
+/web/test/results
+.DS_Store
