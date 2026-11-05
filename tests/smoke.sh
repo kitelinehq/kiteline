@@ -44,7 +44,7 @@ x=$(curl -s -o /dev/null -w '%{http_code}' -H 'Origin: https://evil.example' -d 
 kill -TERM $SRV; for _ in $(seq 30); do kill -0 $SRV 2>/dev/null || break; sleep 0.1; done
 kill -0 $SRV 2>/dev/null && { fail "still running after SIGTERM"; kill -9 $SRV; } || pass "clean shutdown on SIGTERM"
 [ -e "$KITELINE_HOME/runtime.json" ] && fail "runtime.json left behind" || pass "runtime.json removed"
-mode=$(stat -f '%Lp' "$KITELINE_HOME" 2>/dev/null || stat -c '%a' "$KITELINE_HOME")
+mode=$(stat -c '%a' "$KITELINE_HOME" 2>/dev/null || stat -f '%Lp' "$KITELINE_HOME")
 [ "$mode" = 700 ] && pass "data dir 0700" || fail "data dir mode $mode"
 echo; [ $fails = 0 ] && echo "all passed" || echo "$fails FAILED"
 exit $fails
