@@ -5,3 +5,4 @@
 /web/test/node_modules
 /web/test/results
 .DS_Store
+/target-linux
