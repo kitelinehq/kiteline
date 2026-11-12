@@ -33,6 +33,10 @@ pub enum Surface {
     TerminalApp {
         tty: String,
     },
+    /// macOS iTerm2 session, found by its tty.
+    Iterm {
+        tty: String,
+    },
 }
 
 impl Surface {
@@ -40,12 +44,13 @@ impl Surface {
         match self {
             Surface::Tmux { .. } => "tmux",
             Surface::TerminalApp { .. } => "Terminal.app",
+            Surface::Iterm { .. } => "iTerm2",
         }
     }
 
     /// Can this surface send single keys (arrows, Escape, digits) without a Return?
     pub fn has_keys(&self) -> bool {
-        matches!(self, Surface::Tmux { .. })
+        matches!(self, Surface::Tmux { .. } | Surface::Iterm { .. })
     }
 }
 
@@ -93,8 +98,10 @@ pub fn locate(tty: &str) -> Result<Surface, NoSurface> {
         return Ok(s);
     }
     #[cfg(target_os = "macos")]
-    if terminal_app::has_tab(tty) {
-        return Ok(Surface::TerminalApp { tty: tty.to_string() });
+    match terminal_app::find(tty) {
+        Some(terminal_app::MacApp::Terminal) => return Ok(Surface::TerminalApp { tty: tty.to_string() }),
+        Some(terminal_app::MacApp::Iterm) => return Ok(Surface::Iterm { tty: tty.to_string() }),
+        None => {}
     }
     Err(NoSurface::Unsupported)
 }
@@ -105,8 +112,10 @@ pub fn read(surface: &Surface, styled: bool) -> anyhow::Result<String> {
         Surface::Tmux { socket, pane, .. } => tmux::capture(socket, pane, styled),
         #[cfg(target_os = "macos")]
         Surface::TerminalApp { tty } => terminal_app::read(tty),
+        #[cfg(target_os = "macos")]
+        Surface::Iterm { tty } => terminal_app::read_app(terminal_app::MacApp::Iterm, tty),
         #[cfg(not(target_os = "macos"))]
-        Surface::TerminalApp { .. } => anyhow::bail!("Terminal.app is macOS only"),
+        Surface::TerminalApp { .. } | Surface::Iterm { .. } => anyhow::bail!("macOS only"),
     }
 }
 
@@ -120,8 +129,15 @@ pub fn paste_and_submit(surface: &Surface, text: &str, still_ok: &dyn Fn() -> bo
         Surface::Tmux { socket, pane, in_mode } => tmux::paste_and_submit(socket, pane, *in_mode, &text, still_ok),
         #[cfg(target_os = "macos")]
         Surface::TerminalApp { tty } => terminal_app::paste_and_submit(tty, &text),
+        #[cfg(target_os = "macos")]
+        Surface::Iterm { tty } => {
+            terminal_app::iterm_write(tty, &format!("\x1b[200~{text}\x1b[201~"), false)?;
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            anyhow::ensure!(still_ok(), "the agent left the foreground while typing; not pressing Return");
+            terminal_app::iterm_write(tty, "\r", false)
+        }
         #[cfg(not(target_os = "macos"))]
-        Surface::TerminalApp { .. } => anyhow::bail!("Terminal.app is macOS only"),
+        Surface::TerminalApp { .. } | Surface::Iterm { .. } => anyhow::bail!("macOS only"),
     }
 }
 
@@ -133,10 +149,26 @@ pub fn send_key(surface: &Surface, key: Key) -> anyhow::Result<()> {
             Key::Enter => terminal_app::paste_and_submit(tty, ""),
             // Interrupt: Esc, then Terminal's Return lands on an empty prompt (harmless).
             Key::Escape => terminal_app::type_raw(tty, "\x1b"),
-            _ => anyhow::bail!("Terminal.app can only receive whole messages; open the session in tmux for keys"),
+            _ => anyhow::bail!("Terminal.app can only receive whole messages; open the session in tmux or iTerm2 for keys"),
         },
+        #[cfg(target_os = "macos")]
+        Surface::Iterm { tty } => terminal_app::iterm_write(tty, key_bytes(key), false),
         #[cfg(not(target_os = "macos"))]
-        Surface::TerminalApp { .. } => anyhow::bail!("Terminal.app is macOS only"),
+        Surface::TerminalApp { .. } | Surface::Iterm { .. } => anyhow::bail!("macOS only"),
+    }
+}
+
+/// What a key sends on a terminal's input.
+pub fn key_bytes(key: Key) -> &'static str {
+    const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    match key {
+        Key::Enter => "\r",
+        Key::Escape => "\x1b",
+        Key::Up => "\x1b[A",
+        Key::Down => "\x1b[B",
+        Key::Tab => "\t",
+        Key::CtrlC => "\x03",
+        Key::Digit(d) => DIGITS[d.min(9) as usize],
     }
 }
 

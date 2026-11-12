@@ -1,8 +1,12 @@
-//! macOS Terminal.app adapter (spike 4): one persistent JXA worker (`osascript -l JavaScript`),
-//! JSON lines in and out. Tabs are found by tty. `do script` pastes and presses Return in one step,
-//! so every safety check must happen before the call.
+//! macOS Terminal.app and iTerm2 adapters (spike 4): one persistent JXA worker
+//! (`osascript -l JavaScript`), JSON lines in and out. Tabs/sessions are found by tty.
 //!
-//! Needs the Automation permission for Terminal (asked once by macOS). Never launches Terminal.
+//! - Terminal.app: `do script` pastes and presses Return in one step, so every safety check must
+//!   happen before the call; no single keys.
+//! - iTerm2: `write text … newline NO` sends raw input, so paste, pause, re-check, then Return,
+//!   like tmux; single keys work.
+//!
+//! Needs the Automation permission for the terminal app (asked once by macOS). Never launches it.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -14,16 +18,28 @@ use serde_json::{json, Value};
 
 const WORKER_JS: &str = r#"
 ObjC.import('Foundation');
-const T = Application('Terminal');
+const APPS = { terminal: Application('com.apple.Terminal'), iterm: Application('com.googlecode.iterm2') };
 function out(o){ const s = JSON.stringify(o) + "\n"; $.NSFileHandle.fileHandleWithStandardOutput.writeData($(s).dataUsingEncoding($.NSUTF8StringEncoding)); }
-function findTab(tty){ for (const w of T.windows()) { for (const t of w.tabs()) { if (t.tty() === tty) return t; } } return null; }
+function findTerminal(tty){ for (const w of APPS.terminal.windows()) { for (const t of w.tabs()) { if (t.tty() === tty) return t; } } return null; }
+function findIterm(tty){ for (const w of APPS.iterm.windows()) { for (const t of w.tabs()) { for (const s of t.sessions()) { if (s.tty() === tty) return s; } } } return null; }
 function handle(m){
-  if (!T.running()) return {ok:false, err:'Terminal is not running', none:true};
-  const tab = findTab('/dev/' + m.tty);
-  if (!tab) return {ok:false, err:'no Terminal tab for ' + m.tty, none:true};
-  if (m.op === 'find') return {ok:true};
-  if (m.op === 'read') return {ok:true, text: tab.contents()};
-  if (m.op === 'type') { T.doScript(m.text, {in: tab}); return {ok:true}; }
+  const A = APPS[m.app];
+  if (!A) return {ok:false, err:'bad app'};
+  if (!A.running()) return {ok:false, err:'not running', none:true};
+  const tty = '/dev/' + m.tty;
+  if (m.app === 'terminal') {
+    const tab = findTerminal(tty);
+    if (!tab) return {ok:false, err:'no Terminal tab for ' + m.tty, none:true};
+    if (m.op === 'find') return {ok:true};
+    if (m.op === 'read') return {ok:true, text: tab.contents()};
+    if (m.op === 'type') { A.doScript(m.text, {in: tab}); return {ok:true}; }
+  } else {
+    const s = findIterm(tty);
+    if (!s) return {ok:false, err:'no iTerm2 session for ' + m.tty, none:true};
+    if (m.op === 'find') return {ok:true};
+    if (m.op === 'read') return {ok:true, text: s.contents()};
+    if (m.op === 'write') { s.write({text: m.text, newline: !!m.newline}); return {ok:true}; }
+  }
   return {ok:false, err:'bad op'};
 }
 const stdin = $.NSFileHandle.fileHandleWithStandardInput;
@@ -97,16 +113,57 @@ fn call(msg: Value, timeout: Duration) -> anyhow::Result<Value> {
     }
 }
 
-fn terminal_running() -> bool {
-    crate::processes().iter().any(|p| p.exe.ends_with("/Terminal.app/Contents/MacOS/Terminal"))
+/// Which macOS terminal app hosts a tty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacApp {
+    Terminal,
+    Iterm,
+}
+
+impl MacApp {
+    fn key(self) -> &'static str {
+        match self {
+            MacApp::Terminal => "terminal",
+            MacApp::Iterm => "iterm",
+        }
+    }
+    fn exe_suffix(self) -> &'static str {
+        match self {
+            MacApp::Terminal => "/Terminal.app/Contents/MacOS/Terminal",
+            MacApp::Iterm => "/Contents/MacOS/iTerm2",
+        }
+    }
+}
+
+/// Which app (if any) has a tab/session on this tty. Only asks apps that are running.
+pub fn find(tty: &str) -> Option<MacApp> {
+    let procs = crate::processes();
+    [MacApp::Iterm, MacApp::Terminal].into_iter().find(|app| {
+        procs.iter().any(|p| p.exe.ends_with(app.exe_suffix()))
+            && call(json!({ "app": app.key(), "op": "find", "tty": tty }), Duration::from_secs(10)).is_ok_and(|r| r["ok"] == true)
+    })
 }
 
 pub fn has_tab(tty: &str) -> bool {
-    terminal_running() && call(json!({ "op": "find", "tty": tty }), Duration::from_secs(10)).is_ok_and(|r| r["ok"] == true)
+    find(tty) == Some(MacApp::Terminal)
+}
+
+pub fn read_app(app: MacApp, tty: &str) -> anyhow::Result<String> {
+    let r = call(json!({ "app": app.key(), "op": "read", "tty": tty }), Duration::from_secs(10))?;
+    anyhow::ensure!(r["ok"] == true, "{}", r["err"].as_str().unwrap_or("read failed"));
+    Ok(r["text"].as_str().unwrap_or_default().to_string())
+}
+
+/// iTerm2: raw write without Return.
+pub fn iterm_write(tty: &str, text: &str, newline: bool) -> anyhow::Result<()> {
+    let secs = 10 + (text.len() / 8_000) as u64;
+    let r = call(json!({ "app": "iterm", "op": "write", "tty": tty, "text": text, "newline": newline }), Duration::from_secs(secs))?;
+    anyhow::ensure!(r["ok"] == true, "{}", r["err"].as_str().unwrap_or("write failed"));
+    Ok(())
 }
 
 pub fn read(tty: &str) -> anyhow::Result<String> {
-    let r = call(json!({ "op": "read", "tty": tty }), Duration::from_secs(10))?;
+    let r = call(json!({ "app": "terminal", "op": "read", "tty": tty }), Duration::from_secs(10))?;
     anyhow::ensure!(r["ok"] == true, "{}", r["err"].as_str().unwrap_or("read failed"));
     Ok(r["text"].as_str().unwrap_or_default().to_string())
 }
@@ -115,14 +172,14 @@ pub fn read(tty: &str) -> anyhow::Result<String> {
 pub fn paste_and_submit(tty: &str, text: &str) -> anyhow::Result<()> {
     let payload = if text.is_empty() { String::new() } else { format!("\x1b[200~{text}\x1b[201~") };
     let secs = 10 + (text.len() / 8_000) as u64;
-    let r = call(json!({ "op": "type", "tty": tty, "text": payload }), Duration::from_secs(secs))?;
+    let r = call(json!({ "app": "terminal", "op": "type", "tty": tty, "text": payload }), Duration::from_secs(secs))?;
     anyhow::ensure!(r["ok"] == true, "{}", r["err"].as_str().unwrap_or("type failed"));
     Ok(())
 }
 
 /// Raw characters (no paste markers); Terminal still appends its Return.
 pub fn type_raw(tty: &str, text: &str) -> anyhow::Result<()> {
-    let r = call(json!({ "op": "type", "tty": tty, "text": text }), Duration::from_secs(10))?;
+    let r = call(json!({ "app": "terminal", "op": "type", "tty": tty, "text": text }), Duration::from_secs(10))?;
     anyhow::ensure!(r["ok"] == true, "{}", r["err"].as_str().unwrap_or("type failed"));
     Ok(())
 }
