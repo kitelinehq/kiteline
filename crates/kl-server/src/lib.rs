@@ -7,6 +7,7 @@ pub mod api;
 pub mod auth;
 pub mod hooks;
 pub mod security;
+pub mod send;
 pub mod state;
 pub mod tls;
 pub mod web;
@@ -29,6 +30,9 @@ pub fn router(app: Arc<App>, https: bool) -> Router {
         .route("/api/auth/logout", post(api::sign_out))
         .route("/api/sessions", get(api::sessions))
         .route("/api/sessions/{id}", get(api::session_detail))
+        .route("/api/sessions/{id}/send", post(api::send))
+        .route("/api/sessions/{id}/screen", get(api::screen))
+        .route("/api/sessions/{id}/key", post(api::key))
         .route("/api/devices", get(api::devices))
         .route("/api/approvals", get(api::approvals))
         .route("/api/approvals/{id}", post(api::decide))

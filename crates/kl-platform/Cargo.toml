@@ -14,6 +14,8 @@ serde_json.workspace = true
 chrono.workspace = true
 libc.workspace = true
 tracing.workspace = true
+anyhow.workspace = true
+dirs.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libproc = "0.14"

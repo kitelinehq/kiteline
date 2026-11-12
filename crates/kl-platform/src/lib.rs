@@ -6,13 +6,14 @@
 
 pub mod live;
 pub mod proc;
+pub mod term;
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 
-pub use live::{apply_live_state, ClaudeLive, LiveProbe};
+pub use live::{add_new_live_sessions, apply_live_state, ClaudeLive, LiveProbe};
 pub use proc::{classify, AgentProc, ProcInfo};
 
 /// Every process on the host (best effort; processes we may not inspect are skipped).
@@ -39,6 +40,11 @@ pub fn open_files(pid: i32) -> Vec<std::path::PathBuf> {
 pub fn agent_processes() -> Vec<AgentProc> {
     let me = std::process::id() as i32;
     processes().into_iter().filter(|p| p.pid != me).filter_map(|p| classify(&p).map(|h| AgentProc { harness: h, info: p })).collect()
+}
+
+/// Fresh info for one process (identity, tty, foreground).
+pub fn proc_info(pid: i32) -> Option<ProcInfo> {
+    processes().into_iter().find(|p| p.pid == pid)
 }
 
 /// Is `pid` alive (or alive but not ours)?

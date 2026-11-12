@@ -6,7 +6,7 @@ use std::time::Duration;
 use chrono::Utc;
 use kl_core::{Config, LiveState, Paths, Session};
 use kl_parsers::Discovery;
-use kl_platform::{apply_live_state, LiveProbe};
+use kl_platform::{add_new_live_sessions, apply_live_state, LiveProbe};
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, Notify};
 
@@ -35,6 +35,8 @@ pub struct App {
     pub hub: Hub,
     /// Rescan now (a hook said something changed).
     pub wake: Notify,
+    /// Phone → terminal deliveries (idempotency + one at a time per session).
+    pub deliveries: crate::send::Deliveries,
 }
 
 pub fn version_of<T: serde::Serialize>(value: &T) -> String {
@@ -59,6 +61,7 @@ impl App {
             probe_processes: true,
             hub: Hub::default(),
             wake: Notify::new(),
+            deliveries: Default::default(),
         })
     }
 
@@ -69,6 +72,7 @@ impl App {
         let t1 = t0.elapsed();
         if self.probe_processes {
             let probe = LiveProbe::collect(&self.paths);
+            add_new_live_sessions(&mut sessions, &probe);
             apply_live_state(&mut sessions, &probe);
         }
         tracing::debug!(

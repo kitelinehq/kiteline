@@ -171,8 +171,10 @@ pub async fn session_detail(
 ) -> Response {
     let Some(session) = app.session(&id) else { return err(StatusCode::NOT_FOUND, "no such session") };
     let s2 = session.clone();
-    let messages = tokio::task::spawn_blocking(move || kl_parsers::messages(&s2)).await.unwrap_or_default();
-    let body = json!({ "session": session, "messages": messages });
+    let (messages, terminal) = tokio::task::spawn_blocking(move || (kl_parsers::messages(&s2), crate::send::terminal_info(&s2)))
+        .await
+        .unwrap_or_else(|_| (Vec::new(), Value::Null));
+    let body = json!({ "session": session, "messages": messages, "terminal": terminal });
     let v = version_of(&body);
     if q.v.as_deref() == Some(v.as_str()) {
         return Json(json!({ "same": true, "v": v })).into_response();
@@ -192,6 +194,52 @@ pub async fn devices(State(app): State<AppState>, Authed(me): Authed) -> Json<Va
         .map(|d| json!({ "id": d.id, "name": d.name, "status": d.status, "lastSeenAt": d.last_seen_at, "createdAt": d.created_at, "current": d.id == me.id }))
         .collect();
     Json(json!({ "devices": list }))
+}
+
+fn refused(r: crate::send::Refused) -> Response {
+    let status = StatusCode::from_u16(r.status).unwrap_or(StatusCode::CONFLICT);
+    (status, Json(json!({ "error": r.message, "code": r.code }))).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendBody {
+    text: String,
+    delivery_id: String,
+}
+
+/// Type a message into the session's terminal and submit it.
+pub async fn send(State(app): State<AppState>, Authed(me): Authed, Path(id): Path<String>, Json(body): Json<SendBody>) -> Response {
+    tracing::info!(device = %me.id, session = %id, "send from phone");
+    match crate::send::send(app, &id, body.text, &body.delivery_id).await {
+        Ok(v) => Json(v).into_response(),
+        Err(r) => refused(r),
+    }
+}
+
+pub async fn screen(State(app): State<AppState>, Authed(_): Authed, Path(id): Path<String>) -> Response {
+    let Some(s) = app.session(&id) else { return err(StatusCode::NOT_FOUND, "no such session") };
+    match tokio::task::spawn_blocking(move || crate::send::screen(&s)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(r)) => refused(r),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "screen read failed"),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct KeyBody {
+    key: String,
+}
+
+pub async fn key(State(app): State<AppState>, Authed(me): Authed, Path(id): Path<String>, Json(body): Json<KeyBody>) -> Response {
+    let Some(k) = kl_platform::term::Key::parse(&body.key) else { return err(StatusCode::BAD_REQUEST, "unknown key") };
+    let Some(s) = app.session(&id) else { return err(StatusCode::NOT_FOUND, "no such session") };
+    tracing::info!(device = %me.id, session = %id, key = %body.key, "key from phone");
+    match tokio::task::spawn_blocking(move || crate::send::key(&s, k)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(r)) => refused(r),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "key failed"),
+    }
 }
 
 pub async fn approvals(State(app): State<AppState>, Authed(_): Authed) -> Json<Value> {

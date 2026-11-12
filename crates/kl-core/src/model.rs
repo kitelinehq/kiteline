@@ -113,6 +113,9 @@ pub struct Session {
     /// Live agent process, when known. Not sent to the phone.
     #[serde(skip)]
     pub pid: Option<i32>,
+    /// Start time of `pid`: `(pid, pid_start)` is the process identity (pids get reused).
+    #[serde(skip)]
+    pub pid_start: Option<u64>,
 }
 
 impl Session {
@@ -132,6 +135,7 @@ impl Session {
             native_id,
             file: None,
             pid: None,
+            pid_start: None,
         }
     }
 }

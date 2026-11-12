@@ -26,6 +26,10 @@ pub struct ClaudeLive {
     pub status: String,
     #[serde(default)]
     pub status_updated_at: i64,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub name: String,
 }
 
 /// One snapshot of the host, taken once per scan.
@@ -114,6 +118,21 @@ fn same_dir(a: &Path, b: &str) -> bool {
     a == b || a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(x, y)| x == y)
 }
 
+/// Live Claude sessions with no transcript yet (started, nothing sent): add them so the phone can
+/// see and message them. Their transcript replaces the entry once it exists.
+pub fn add_new_live_sessions(sessions: &mut Vec<Session>, probe: &LiveProbe) {
+    for rec in probe.claude.values() {
+        if sessions.iter().any(|s| s.harness == Harness::Claude && s.native_id == rec.session_id) {
+            continue;
+        }
+        let at = chrono::DateTime::from_timestamp_millis(rec.status_updated_at).unwrap_or_else(chrono::Utc::now);
+        let mut s = Session::new(Harness::Claude, rec.session_id.clone(), at);
+        s.title = if rec.name.is_empty() { "New session".into() } else { rec.name.clone() };
+        s.cwd = rec.cwd.clone();
+        sessions.push(s);
+    }
+}
+
 /// Set `live_state`, `tty` and `pid` on each session. `sessions` may be in any order.
 pub fn apply_live_state(sessions: &mut [Session], probe: &LiveProbe) {
     let mut order: Vec<usize> = (0..sessions.len()).collect();
@@ -126,10 +145,12 @@ pub fn apply_live_state(sessions: &mut [Session], probe: &LiveProbe) {
         s.live_state = LiveState::History;
         s.tty.clear();
         s.pid = None;
+        s.pid_start = None;
         if s.harness == Harness::Claude {
             if let Some(rec) = probe.claude.get(&s.native_id) {
                 s.live_state = claude_state(&rec.status);
                 s.pid = Some(rec.pid);
+                s.pid_start = probe.agent(rec.pid).map(|a| a.info.start);
                 s.tty = probe.agent(rec.pid).map(|a| a.info.tty.clone()).unwrap_or_default();
                 used.insert(rec.pid);
                 continue;
@@ -139,6 +160,7 @@ pub fn apply_live_state(sessions: &mut [Session], probe: &LiveProbe) {
             if probe.agent(pid).is_some_and(|a| a.harness == s.harness) {
                 s.live_state = file_state(s);
                 s.pid = Some(pid);
+                s.pid_start = probe.agent(pid).map(|a| a.info.start);
                 s.tty = probe.agent(pid).map(|a| a.info.tty.clone()).unwrap_or_default();
                 used.insert(pid);
             }
@@ -161,6 +183,7 @@ pub fn apply_live_state(sessions: &mut [Session], probe: &LiveProbe) {
         if let Some(a) = candidate {
             s.live_state = file_state(s);
             s.pid = Some(a.info.pid);
+            s.pid_start = Some(a.info.start);
             s.tty = a.info.tty.clone();
             used.insert(a.info.pid);
         }
@@ -187,7 +210,17 @@ mod tests {
     #[test]
     fn claude_record_maps_status() {
         let mut probe = LiveProbe { agents: vec![agent(10, Harness::Claude, "/w", 0, "ttys001")], ..Default::default() };
-        probe.claude.insert("c1".into(), ClaudeLive { pid: 10, session_id: "c1".into(), status: "waiting".into(), status_updated_at: 0 });
+        probe.claude.insert(
+            "c1".into(),
+            ClaudeLive {
+                pid: 10,
+                session_id: "c1".into(),
+                status: "waiting".into(),
+                status_updated_at: 0,
+                cwd: String::new(),
+                name: String::new(),
+            },
+        );
         let mut s = vec![session(Harness::Claude, "c1", "/w", 5), session(Harness::Claude, "c2", "/w", 1)];
         apply_live_state(&mut s, &probe);
         assert_eq!(s[0].live_state, LiveState::Asking);
@@ -220,6 +253,27 @@ mod tests {
         apply_live_state(&mut s, &probe);
         assert_eq!(s[0].live_state, LiveState::Working, "recent write = working");
         assert_eq!(s[1].live_state, LiveState::History);
+    }
+
+    #[test]
+    fn new_claude_session_without_transcript_is_listed() {
+        let mut probe = LiveProbe { agents: vec![agent(40, Harness::Claude, "/w", 0, "ttys009")], ..Default::default() };
+        let rec = ClaudeLive {
+            pid: 40,
+            session_id: "fresh".into(),
+            status: "idle".into(),
+            status_updated_at: 0,
+            cwd: "/w".into(),
+            name: String::new(),
+        };
+        probe.claude.insert("fresh".into(), rec);
+        let mut s = vec![session(Harness::Claude, "old", "/w", 500)];
+        add_new_live_sessions(&mut s, &probe);
+        add_new_live_sessions(&mut s, &probe);
+        assert_eq!(s.len(), 2, "added once");
+        apply_live_state(&mut s, &probe);
+        let fresh = s.iter().find(|x| x.native_id == "fresh").unwrap();
+        assert_eq!((fresh.live_state, fresh.tty.as_str(), fresh.title.as_str()), (LiveState::Open, "ttys009", "New session"));
     }
 
     #[test]
