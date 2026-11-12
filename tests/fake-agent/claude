@@ -1,0 +1,85 @@
+#!/usr/bin/env node
+// Fake Claude Code for tests: no account, no network, no cost. Behaves like the parts Kiteline uses:
+// - ~/.claude/sessions/<pid>.json live record (sessionId, cwd, status idle|busy)
+// - a TUI prompt line "❯ " + NBSP + dim placeholder; bracketed paste on
+// - each submitted message is appended to ~/.claude/projects/<slug>/<id>.jsonl, then an assistant
+//   reply "echo: <first line>" after a short "busy" phase.
+// HOME decides where files go (point it at a temp dir).
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const home = process.env.HOME;
+const cwd = process.cwd();
+const sid = crypto.randomUUID();
+const slug = cwd.replace(/[^A-Za-z0-9]/g, '-');
+const projDir = path.join(home, '.claude/projects', slug);
+const sessDir = path.join(home, '.claude/sessions');
+fs.mkdirSync(projDir, { recursive: true });
+fs.mkdirSync(sessDir, { recursive: true });
+const transcript = path.join(projDir, sid + '.jsonl');
+const record = path.join(sessDir, process.pid + '.json');
+
+function setStatus(status) {
+  fs.writeFileSync(record, JSON.stringify({ pid: process.pid, sessionId: sid, cwd, status, statusUpdatedAt: Date.now(), kind: 'interactive' }));
+}
+function append(obj) { fs.appendFileSync(transcript, JSON.stringify(obj) + '\n'); }
+
+let input = '';
+let lines = [];
+const out = s => process.stdout.write(s);
+function draw() {
+  out('\x1b[2J\x1b[H');
+  out(' fake Claude Code (Kiteline test agent)\n\n');
+  for (const l of lines.slice(-15)) out(l + '\n');
+  out('\n' + '─'.repeat(60) + '\n');
+  const shown = input.split('\n');
+  out('\x1b[39m❯ ' + (input ? shown[0] : '\x1b[2mTry "write a test"\x1b[0m') + '\n');
+  for (const l of shown.slice(1)) out('  ' + l + '\n');
+  out('─'.repeat(60) + '\n  fake-model │ ' + path.basename(cwd) + '\n');
+}
+
+function submit(text) {
+  if (!text.trim()) return;
+  const at = new Date().toISOString();
+  append({ type: 'user', sessionId: sid, cwd, timestamp: at, message: { role: 'user', content: text } });
+  lines.push('> ' + text.split('\n')[0]);
+  setStatus('busy'); draw();
+  setTimeout(() => {
+    const reply = 'echo: ' + text.split('\n')[0];
+    append({ type: 'assistant', sessionId: sid, timestamp: new Date().toISOString(), message: { role: 'assistant', model: 'fake-model', content: [{ type: 'text', text: reply }] } });
+    lines.push('● ' + reply);
+    setStatus('idle'); draw();
+  }, 400);
+}
+
+process.title = 'claude';
+setStatus('idle');
+const cleanup = () => { try { fs.unlinkSync(record); } catch { /* gone */ } process.stdout.write('\x1b[?2004l'); };
+process.on('exit', cleanup);
+process.on('SIGTERM', () => process.exit(0));
+process.on('SIGHUP', () => process.exit(0));
+if (process.stdin.isTTY) process.stdin.setRawMode(true);
+out('\x1b[?2004h');
+draw();
+
+let pasting = false;
+let buf = '';
+process.stdin.on('data', d => {
+  buf += d.toString('utf8');
+  while (buf.length) {
+    if (buf.startsWith('\x1b[200~')) { pasting = true; buf = buf.slice(6); continue; }
+    if (buf.startsWith('\x1b[201~')) { pasting = false; buf = buf.slice(6); continue; }
+    if (buf.startsWith('\x1b[') && buf.length < 6 && '\x1b[200~'.startsWith(buf)) return; // wait for more
+    const c = buf[0]; buf = buf.slice(1);
+    if (pasting) { input += c === '\r' ? '\n' : c; continue; }
+    if (c === '\r' || c === '\n') { const t = input; input = ''; submit(t); continue; }
+    if (c === '\x03' || c === '\x04') process.exit(0);
+    if (c === '\x15') { input = ''; continue; }            // Ctrl-U
+    if (c === '\x7f') { input = input.slice(0, -1); continue; }
+    if (c === '\x1b') { buf = buf.replace(/^\[[A-D]/, ''); continue; } // Esc / arrows: ignore
+    input += c;
+  }
+  draw();
+});

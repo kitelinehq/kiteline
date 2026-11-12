@@ -56,7 +56,11 @@ fn is_rule(line: &str) -> bool {
 
 /// Find the agent's input line near the bottom of `screen` and say whether it holds text.
 pub fn input_line(screen: &str) -> InputLine {
-    let lines: Vec<&str> = screen.lines().collect();
+    let mut lines: Vec<&str> = screen.lines().collect();
+    // Tall terminals pad the capture with blank rows below a prompt drawn near the top.
+    while lines.last().is_some_and(|l| visible(l).iter().all(|(c, _)| c.is_whitespace())) {
+        lines.pop();
+    }
     let start = lines.len().saturating_sub(20);
     let Some(at) = (start..lines.len()).rev().find(|&i| {
         let v = visible(lines[i]);
@@ -124,6 +128,12 @@ mod tests {
         assert_eq!(input_line(&s), InputLine::Text("half typed words".into()));
         let multi = format!("{RULE}\n❯\u{a0}line one\n  line two\n{RULE}\n");
         assert_eq!(input_line(&multi), InputLine::Text("line one\nline two".into()));
+    }
+
+    #[test]
+    fn prompt_near_the_top_of_a_tall_screen() {
+        let s = format!("{}{}", claude("\x1b[39m❯\u{a0}\x1b[2mTry \"x\"\x1b[0m"), "\n".repeat(40));
+        assert_eq!(input_line(&s), InputLine::Empty);
     }
 
     #[test]
