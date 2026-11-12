@@ -49,12 +49,32 @@ later, notifications), so pick one:
 | `kl devices`, `kl devices approve ID`, `kl devices revoke ID` | Manage phones |
 | `kl install [--dry-run]`, `kl uninstall` | Background service |
 | `kl status`, `kl doctor` | Is it running; what's wrong |
+| `kl hooks install [--settings FILE]`, `kl hooks uninstall`, `kl hooks` | Claude Code hooks: approvals on the phone, instant "arrived/done" (merges into `~/.claude/settings.json`, keeps a backup) |
+| `kl codex [args]` | Start Codex on Kiteline's shared Codex server: phone approvals + sending without typing |
+
+## Controlling sessions from the phone
+
+| Where the agent runs | Send | Keys (menus, Esc) | Live screen |
+|---|---|---|---|
+| tmux (macOS, Linux) | ✓ | ✓ | ✓ |
+| iTerm2 (macOS) | ✓ | ✓ | ✓ |
+| Terminal.app (macOS) | ✓ | Esc only | ✓ |
+| `kl codex` (any terminal) | ✓ via the Codex server | — | terminal adapter if any |
+| Other terminals (VS Code, Ghostty, Alacritty…) | **Move to tmux** button (idle sessions): restarts the same session in tmux | | |
+
+Kiteline never types over you: if something is in the agent's input box at the computer, the phone is told so
+and nothing is typed. A message is never typed twice (each send carries a delivery id). Approvals: Claude
+(with `kl hooks install`, when Claude asks rather than auto mode) and Codex (`kl codex`); first answer wins,
+desk or phone; if Kiteline is down the desk dialog works as normal and nothing is auto-approved.
 
 ## Security model
 
-- **Password + device approval.** A phone signs in with the password. With a pairing code (from
-  the QR code) it is approved at once; otherwise it waits until you run `kl devices approve <id>`
-  on the computer.
+- **Pairing QR or password + device approval.** The one-time QR/link from `kl pair` / `kl serve --tunnel`
+  signs a phone in without the password (single use, 10 minutes, shown only on your screen: keep it private;
+  `pair_without_password = false` in config.toml also asks for the password). Signing in with only the
+  password leaves the phone waiting until you run `kl devices approve <id>` on the computer.
+- **Approvals come only from signed-in phones.** The local hook socket only receives events; nothing local
+  can answer an approval.
 - **Nothing is trusted for coming from 127.0.0.1.** Tunnels and other users on the same machine
   arrive there too. Only the CLI, running as you, can set the password, create pairing codes or
   approve devices (files are `0600` in a `0700` folder).
@@ -63,7 +83,8 @@ later, notifications), so pick one:
 - Sign-in rate limit: 8 per minute per IP, 60 per hour overall.
 - Strict CSP (no inline script), `frame-ancestors 'none'`, same-origin check on the API,
   no transcript paths sent to the phone.
-- Kiteline only **reads** agent transcripts (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.pi`).
+- Kiteline **reads** agent transcripts (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.pi`) and types only into
+  live sessions you send to from an approved phone; prompts are stripped of control characters first.
 
 ## Where things live
 
