@@ -55,24 +55,28 @@ fn vnode_path(pid: i32, fd: i32) -> Option<PathBuf> {
     path_at(&buf, 24 + VNODE_INFO)
 }
 
-/// argv via sysctl KERN_PROCARGS2: `[argc:i32][exec_path\0][\0 padding][argv0\0argv1\0…]`.
-fn argv_of(pid: i32) -> Vec<String> {
+/// Raw KERN_PROCARGS2: `[argc:i32][exec_path\0][\0 padding][argv0\0…argvN\0][env0\0…]`.
+fn procargs(pid: i32) -> Option<Vec<u8>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut size: libc::size_t = 0;
     unsafe {
         if libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0) != 0 {
-            return vec![];
+            return None;
         }
     }
     let mut buf = vec![0u8; size];
     unsafe {
         if libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr() as *mut _, &mut size, std::ptr::null_mut(), 0) != 0 {
-            return vec![];
+            return None;
         }
     }
-    if size < 4 {
-        return vec![];
-    }
+    buf.truncate(size);
+    (size >= 4).then_some(buf)
+}
+
+/// (argv, environment strings `K=V`).
+fn split_procargs(buf: &[u8]) -> (Vec<String>, Vec<String>) {
+    let size = buf.len();
     let argc = i32::from_ne_bytes(buf[0..4].try_into().unwrap()).max(0) as usize;
     let mut i = 4;
     while i < size && buf[i] != 0 {
@@ -81,16 +85,44 @@ fn argv_of(pid: i32) -> Vec<String> {
     while i < size && buf[i] == 0 {
         i += 1;
     }
-    let mut out = Vec::with_capacity(argc);
-    while out.len() < argc && i < size {
-        let st = i;
-        while i < size && buf[i] != 0 {
-            i += 1;
+    let next = |i: &mut usize| -> Option<String> {
+        if *i >= size {
+            return None;
         }
-        out.push(String::from_utf8_lossy(&buf[st..i]).into_owned());
-        i += 1;
+        let st = *i;
+        while *i < size && buf[*i] != 0 {
+            *i += 1;
+        }
+        let s = String::from_utf8_lossy(&buf[st..*i]).into_owned();
+        *i += 1;
+        Some(s)
+    };
+    let mut argv = Vec::with_capacity(argc);
+    while argv.len() < argc {
+        match next(&mut i) {
+            Some(a) => argv.push(a),
+            None => break,
+        }
     }
-    out
+    let mut env = Vec::new();
+    while let Some(e) = next(&mut i) {
+        if e.is_empty() {
+            break;
+        }
+        if e.contains('=') {
+            env.push(e);
+        }
+    }
+    (argv, env)
+}
+
+fn argv_of(pid: i32) -> Vec<String> {
+    procargs(pid).map(|b| split_procargs(&b).0).unwrap_or_default()
+}
+
+/// Environment of a process of the same user (empty if not allowed).
+pub fn environ(pid: i32) -> Vec<String> {
+    procargs(pid).map(|b| split_procargs(&b).1).unwrap_or_default()
 }
 
 pub fn processes() -> Vec<ProcInfo> {

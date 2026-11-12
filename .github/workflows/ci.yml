@@ -47,3 +47,5 @@ jobs:
         run: cd web/test && npm install --no-audit --no-fund && node ui.test.js
       - name: Send into a terminal (fake agent in tmux)
         run: tests/e2e/fake-send.sh
+      - name: Take over (move a session into tmux)
+        run: tests/e2e/takeover.sh

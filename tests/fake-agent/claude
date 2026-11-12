@@ -12,7 +12,8 @@ const crypto = require('crypto');
 
 const home = process.env.HOME;
 const cwd = process.cwd();
-const sid = crypto.randomUUID();
+const ri = process.argv.indexOf('--resume');
+const sid = ri > 0 && process.argv[ri + 1] ? process.argv[ri + 1] : crypto.randomUUID();
 const slug = cwd.replace(/[^A-Za-z0-9]/g, '-');
 const projDir = path.join(home, '.claude/projects', slug);
 const sessDir = path.join(home, '.claude/sessions');
@@ -27,7 +28,7 @@ function setStatus(status) {
 function append(obj) { fs.appendFileSync(transcript, JSON.stringify(obj) + '\n'); }
 
 let input = '';
-let lines = [];
+let lines = ri > 0 ? ['(resumed ' + sid.slice(0, 8) + ')'] : [];
 const out = s => process.stdout.write(s);
 function draw() {
   out('\x1b[2J\x1b[H');
@@ -54,7 +55,8 @@ function submit(text) {
   }, 400);
 }
 
-process.title = 'claude';
+// No process.title: on macOS renaming the process wipes its readable environment (take-over needs it).
+// Kiteline still recognises it: `node …/claude` matches by the script name.
 setStatus('idle');
 const cleanup = () => { try { fs.unlinkSync(record); } catch { /* gone */ } process.stdout.write('\x1b[?2004l'); };
 process.on('exit', cleanup);

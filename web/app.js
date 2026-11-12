@@ -271,7 +271,21 @@ function renderComposer() {
   const s = app.detailSession;
   c.hidden = false;
   if (!t.canType) {
-    c.replaceChildren(h('p', { class: 'muted small', text: s && s.liveState === 'history' ? 'Not running. Start it on the computer to send messages.' : (t.reason || 'Read-only.') }));
+    delete c.dataset.ready;
+    const note = h('p', { class: 'muted small', text: s && s.liveState === 'history' ? 'Not running. Start it on the computer to send messages.' : (t.reason || 'Read-only.') });
+    if (!t.takeOver) { c.replaceChildren(note); return; }
+    const status = h('p', { class: 'sendstatus', role: 'status' });
+    const btn = h('button', { class: 'btn secondary', type: 'button' }, 'Move to tmux');
+    btn.addEventListener('click', async () => {
+      if (s.liveState !== 'open') { status.className = 'sendstatus err'; status.textContent = 'Wait until the agent is idle.'; return; }
+      if (!confirm('Restart this session inside tmux so the phone can type into it? The agent restarts with the same conversation; at the computer, follow it with "tmux attach".')) return;
+      btn.disabled = true; status.className = 'sendstatus'; status.textContent = 'Moving…';
+      const r = await api(`/api/sessions/${encodeURIComponent(app.detailId)}/takeover`, { method: 'POST', body: '{}' });
+      btn.disabled = false;
+      if (r.ok) { status.textContent = `Moved. At the computer: ${r.body.attach}`; app.detailV = ''; setTimeout(() => loadDetail(false), 2500); }
+      else { status.className = 'sendstatus err'; status.textContent = r.body.error || `Failed (${r.status})`; }
+    });
+    c.replaceChildren(note, h('div', { class: 'row' }, btn), status);
     return;
   }
   if (c.dataset.ready === app.detailId) { updateComposerState(); return; }

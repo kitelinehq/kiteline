@@ -70,6 +70,13 @@ pub fn processes() -> Vec<ProcInfo> {
     out
 }
 
+/// Environment of a process of the same user (empty if not allowed).
+pub fn environ(pid: i32) -> Vec<String> {
+    fs::read(format!("/proc/{pid}/environ"))
+        .map(|b| b.split(|&c| c == 0).filter(|e| e.contains(&b'=')).map(|e| String::from_utf8_lossy(e).into_owned()).collect())
+        .unwrap_or_default()
+}
+
 pub fn open_files(pid: i32) -> Vec<PathBuf> {
     let Ok(dir) = fs::read_dir(format!("/proc/{pid}/fd")) else { return vec![] };
     dir.flatten()

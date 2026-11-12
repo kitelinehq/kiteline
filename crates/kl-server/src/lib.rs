@@ -10,6 +10,7 @@ pub mod hooks;
 pub mod security;
 pub mod send;
 pub mod state;
+pub mod takeover;
 pub mod tls;
 pub mod web;
 
@@ -34,6 +35,7 @@ pub fn router(app: Arc<App>, https: bool) -> Router {
         .route("/api/sessions/{id}/send", post(api::send))
         .route("/api/sessions/{id}/screen", get(api::screen))
         .route("/api/sessions/{id}/key", post(api::key))
+        .route("/api/sessions/{id}/takeover", post(api::take_over))
         .route("/api/devices", get(api::devices))
         .route("/api/approvals", get(api::approvals))
         .route("/api/approvals/{id}", post(api::decide))

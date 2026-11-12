@@ -36,6 +36,16 @@ pub fn open_files(pid: i32) -> Vec<std::path::PathBuf> {
     Vec::new()
 }
 
+/// Environment (`K=V`) of a process owned by this user.
+pub fn environ(pid: i32) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    return macos::environ(pid);
+    #[cfg(target_os = "linux")]
+    return linux::environ(pid);
+    #[allow(unreachable_code)]
+    Vec::new()
+}
+
 /// Agent processes only.
 pub fn agent_processes() -> Vec<AgentProc> {
     let me = std::process::id() as i32;
@@ -54,4 +64,19 @@ pub fn pid_alive(pid: i32) -> bool {
     }
     let r = unsafe { libc::kill(pid, 0) };
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(test)]
+mod env_tests {
+    #[test]
+    fn reads_a_child_environment() {
+        // Not a system binary: macOS hides the environment of platform binaries like /bin/sleep.
+        let mut child =
+            std::process::Command::new("node").args(["-e", "setTimeout(()=>{},5000)"]).env("KL_ENV_PROBE", "yes 42").spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let env = super::environ(child.id() as i32);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(env.iter().any(|e| e == "KL_ENV_PROBE=yes 42"), "{env:?}");
+    }
 }

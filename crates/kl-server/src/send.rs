@@ -202,7 +202,10 @@ pub fn session_info(app: &App, s: &Session) -> Value {
 pub fn terminal_info(s: &Session) -> Value {
     match live_target(s).and_then(|(_, tty)| surface_for(&tty)) {
         Ok(surface) => json!({ "kind": surface.kind(), "canType": true, "keys": surface.has_keys() }),
-        Err(r) => json!({ "canType": false, "reason": r.message, "code": r.code }),
+        Err(r) => {
+            let movable = r.code == "read_only" && matches!(s.harness, kl_core::Harness::Claude | kl_core::Harness::Codex);
+            json!({ "canType": false, "reason": r.message, "code": r.code, "takeOver": movable })
+        }
     }
 }
 

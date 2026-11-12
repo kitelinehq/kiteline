@@ -254,6 +254,18 @@ pub async fn key(State(app): State<AppState>, Authed(me): Authed, Path(id): Path
     }
 }
 
+/// Move an idle session into tmux so the phone can type into it.
+pub async fn take_over(State(app): State<AppState>, Authed(me): Authed, Path(id): Path<String>) -> Response {
+    let Some(s) = app.session(&id) else { return err(StatusCode::NOT_FOUND, "no such session") };
+    tracing::info!(device = %me.id, session = %id, "take over requested from phone");
+    let a2 = app.clone();
+    match tokio::task::spawn_blocking(move || crate::takeover::take_over(&a2, &s)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(r)) => refused(r),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "take over failed"),
+    }
+}
+
 pub async fn approvals(State(app): State<AppState>, Authed(_): Authed) -> Json<Value> {
     let list = app.hub.list();
     Json(json!({ "v": crate::state::version_of(&list), "approvals": list }))
