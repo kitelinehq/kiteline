@@ -159,6 +159,41 @@ async fn pair_code_approves_immediately_once() {
 }
 
 #[tokio::test]
+async fn pair_code_alone_signs_in_once_and_wrong_code_does_not() {
+    let e = env();
+    let r = svc(&e.app, "203.0.113.10:4000");
+    e.files.set_password("correct horse").unwrap();
+    let (s, _, _) = call(&r, post("/api/auth", json!({"password":"","pairCode":"made-up-code"}))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "unknown code");
+    let (s, _, _) = call(&r, post("/api/auth", json!({"password":""}))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "no code, no password");
+    let code = e.files.new_pair_code().unwrap();
+    let (s, h, b) = call(&r, post("/api/auth", json!({"password":"","pairCode":code}))).await;
+    assert_eq!((s, b["status"].as_str()), (StatusCode::OK, Some("approved")));
+    let c = cookie_from(&h);
+    assert_eq!(call(&r, get("/api/sessions", Some(&c))).await.0, StatusCode::OK);
+    let (s, _, _) = call(&r, post("/api/auth", json!({"password":"","pairCode":code}))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "single use");
+}
+
+#[tokio::test]
+async fn pair_code_alone_refused_when_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::with(dir.path().join("data"), dir.path());
+    paths.ensure().unwrap();
+    let mut app = App::new(paths.clone(), Config { pair_without_password: false, ..Config::default() });
+    Arc::get_mut(&mut app).unwrap().probe_processes = false;
+    let files = AuthFiles::new(&paths);
+    files.set_password("correct horse").unwrap();
+    let code = files.new_pair_code().unwrap();
+    let r = svc(&app, "203.0.113.11:4000");
+    let (s, _, _) = call(&r, post("/api/auth", json!({"password":"","pairCode":code}))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "password still required");
+    let (s, _, b) = call(&r, post("/api/auth", json!({"password":"correct horse","pairCode":code}))).await;
+    assert_eq!((s, b["status"].as_str()), (StatusCode::OK, Some("approved")), "code was not consumed by the refused try");
+}
+
+#[tokio::test]
 async fn cross_origin_and_headers() {
     let e = env();
     let r = svc(&e.app, "127.0.0.1:4000");

@@ -66,6 +66,7 @@ pub async fn auth_status(State(app): State<AppState>, ConnectInfo(peer): Connect
     let device = cookie_value(&headers).and_then(|c| auth.device(&c, &ip));
     Json(json!({
         "passwordSet": auth.password_set(),
+        "pairWithoutPassword": app.config.pair_without_password,
         "device": device.map(|d| json!({ "id": d.id, "name": d.name, "status": d.status })),
         "version": kl_core::VERSION,
     }))
@@ -96,12 +97,15 @@ pub async fn sign_in(
     let app2 = app.clone();
     let ip2 = ip.clone();
     // Argon2 is deliberately slow: keep it off the async workers.
-    let result =
-        tokio::task::spawn_blocking(move || app2.auth.lock().unwrap().sign_in(&body.password, body.pair_code.as_deref(), &name, &ip2))
-            .await;
+    let code_alone = app.config.pair_without_password;
+    let result = tokio::task::spawn_blocking(move || {
+        app2.auth.lock().unwrap().sign_in_with(&body.password, body.pair_code.as_deref(), &name, &ip2, code_alone)
+    })
+    .await;
     let secure = is_https(https, &peer, &headers);
     match result {
         Ok(SignIn::Approved(c)) => {
+            tracing::info!(%ip, device = %c.split('.').next().unwrap_or_default(), "device signed in (approved)");
             ([(header::SET_COOKIE, set_cookie(&c, secure, SESSION_DAYS * 86400))], Json(json!({ "status": "approved" }))).into_response()
         }
         Ok(SignIn::Pending(c)) => {
@@ -117,6 +121,13 @@ pub async fn sign_in(
         Ok(SignIn::BadPassword) => {
             tracing::warn!(%ip, "wrong password");
             err(StatusCode::UNAUTHORIZED, "wrong password")
+        }
+        Ok(SignIn::BadPairCode) => {
+            tracing::warn!(%ip, "pairing code used, expired or unknown");
+            err(
+                StatusCode::UNAUTHORIZED,
+                "this QR code was already used or has expired: sign in with the password, or run `kl pair` for a new one",
+            )
         }
         Ok(SignIn::NoPassword) => err(StatusCode::CONFLICT, "no password yet: run `kl setup` on the computer"),
         Ok(SignIn::RateLimited) => err(StatusCode::TOO_MANY_REQUESTS, "too many attempts, wait a minute"),

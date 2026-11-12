@@ -278,7 +278,7 @@ fn serve(port: Option<u16>, lan: bool, tunnel: bool) -> anyhow::Result<()> {
 fn print_pairing(files: &AuthFiles, base: &str) -> anyhow::Result<()> {
     let code = files.new_pair_code()?;
     let link = format!("{}/#pair={}", base.trim_end_matches('/'), code);
-    println!("\nScan with your phone camera (one-time, valid 10 minutes):\n");
+    println!("\nScan with your phone camera to sign in (one-time, valid 10 minutes; keep this code private):\n");
     println!("{}", qr::render(&link));
     println!("{link}\n");
     Ok(())
@@ -292,7 +292,7 @@ fn pair(url: Option<String>) -> anyhow::Result<()> {
         .or_else(|| client::Runtime::read(&paths).and_then(|r| r.tunnel_url))
         .unwrap_or_else(|| format!("http://localhost:{}", config.port));
     print_pairing(&files, &base)?;
-    println!("The phone signs in with your password; this code approves it without `kl devices approve`.");
+    println!("Opening the link signs the phone in once, no password needed (set pair_without_password = false in config.toml to also ask for it).");
     Ok(())
 }
 

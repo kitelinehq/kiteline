@@ -22,6 +22,9 @@ pub struct Config {
     pub history_days: u32,
     /// How long a tool approval waits for the phone before the desk dialog is left to decide alone.
     pub approval_wait_secs: u64,
+    /// A one-time pairing QR/link signs the phone in without the password (scanning a code shown on
+    /// this computer's screen already proves presence). Set false to also require the password.
+    pub pair_without_password: bool,
 }
 
 impl Default for Config {
@@ -33,6 +36,7 @@ impl Default for Config {
             scan_interval_secs: 3,
             history_days: 30,
             approval_wait_secs: 570,
+            pair_without_password: true,
         }
     }
 }

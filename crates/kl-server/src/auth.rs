@@ -2,7 +2,9 @@
 //!
 //! Trust model (multi-user Linux safe): the password, pair codes and device approval are managed by
 //! the CLI as the owning user (files are 0600 under a 0700 dir). The web API can only *use* them:
-//! sign in with password (+ pair code → approved, else pending). Nothing is trusted just because
+//! sign in with password (+ pair code → approved, else pending), or with a pair code alone when
+//! `pair_without_password` is on (the code is single-use, 10 minutes, shown only on this computer's
+//! screen). Nothing is trusted just because
 //! it came from 127.0.0.1, since other local users and tunnels also arrive there.
 
 use std::collections::{HashMap, VecDeque};
@@ -200,6 +202,8 @@ pub enum SignIn {
     Approved(String),
     Pending(String),
     BadPassword,
+    /// Pair code alone: unknown, used or expired.
+    BadPairCode,
     NoPassword,
     RateLimited,
 }
@@ -240,15 +244,31 @@ impl AuthState {
     /// Sign in with the password; a valid pair code makes the device approved at once.
     /// Returns the cookie value (`<id>.<secret>`) on success.
     pub fn sign_in(&mut self, password: &str, pair_code: Option<&str>, name: &str, ip: &str) -> SignIn {
+        self.sign_in_with(password, pair_code, name, ip, false)
+    }
+
+    /// `code_alone`: an empty password plus a valid pair code is enough.
+    pub fn sign_in_with(&mut self, password: &str, pair_code: Option<&str>, name: &str, ip: &str, code_alone: bool) -> SignIn {
         if !self.limiter.allow(ip) {
             return SignIn::RateLimited;
         }
         self.refresh();
         let Some(hash) = self.settings.1.password_hash.clone() else { return SignIn::NoPassword };
-        if !verify_password(&hash, password) {
-            return SignIn::BadPassword;
-        }
-        let approved = pair_code.filter(|c| !c.is_empty()).is_some_and(|c| self.files.take_pair_code(c).unwrap_or(false));
+        let code = pair_code.filter(|c| !c.is_empty());
+        let approved = match code {
+            Some(c) if code_alone && password.is_empty() => {
+                if !self.files.take_pair_code(c).unwrap_or(false) {
+                    return SignIn::BadPairCode;
+                }
+                true
+            }
+            _ => {
+                if !verify_password(&hash, password) {
+                    return SignIn::BadPassword;
+                }
+                code.is_some_and(|c| self.files.take_pair_code(c).unwrap_or(false))
+            }
+        };
         let id = random_token(9);
         let secret = random_token(32);
         let now = Utc::now();

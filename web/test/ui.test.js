@@ -180,17 +180,19 @@ try {
     assert.match(list, /No devices yet/);
   });
 
-  await step('pairing link approves without the CLI', async () => {
+  await step('pairing link signs in without the password, once', async () => {
     const out = execFileSync(KL, ['pair', '--url', BASE], { env }).toString();
     const link = out.match(/http:\/\/127\.0\.0\.1:\d+\/#pair=[\w-]+/)[0];
     dom_jar.jar = new (await import('jsdom')).CookieJar();
     dom = await open(link); doc = dom.window.document;
-    await until(() => doc.querySelector('#pw'), 'sign-in');
+    await until(() => doc.querySelectorAll('.item').length === 2, 'list without password or approval', 8000);
     assert.equal(dom.window.location.hash, '', 'code removed from the address bar');
-    assert.match(doc.body.textContent, /approved automatically/);
-    doc.querySelector('#pw').value = 'correct horse';
-    doc.querySelector('form').dispatchEvent(new dom.window.Event('submit', { cancelable: true }));
-    await until(() => doc.querySelectorAll('.item').length === 2, 'list without approval', 8000);
+    // Same link again in a fresh browser: code already used → password form with a reason.
+    dom_jar.jar = new (await import('jsdom')).CookieJar();
+    const again = await open(link); const d2 = again.window.document;
+    await until(() => d2.querySelector('#pw'), 'password form');
+    assert.match(d2.querySelector('.err').textContent, /already used|expired/);
+    again.window.close();
   });
 
   await step('no SSE events (tunnel buffering) → polling still updates the list', async () => {

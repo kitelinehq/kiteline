@@ -485,7 +485,19 @@ async function boot() {
   app.version = r.body.version;
   const d = r.body.device;
   if (!r.body.passwordSet) { app.view = 'setup'; return needSetup(); }
-  if (!d) { app.me = null; app.view = 'signin'; return signIn(); }
+  if (!d) {
+    app.me = null; app.view = 'signin';
+    const code = sessionStorage.getItem('kl_pair');
+    if (code && r.body.pairWithoutPassword) {
+      // One-time QR/link: no password needed.
+      show(h('p', { class: 'muted center pad', text: 'Signing in with the pairing code…' }));
+      const a = await api('/api/auth', { method: 'POST', body: JSON.stringify({ password: '', pairCode: code }) });
+      sessionStorage.removeItem('kl_pair');
+      if (a.status === 200) return boot();
+      return signIn(a.body.error || 'Pairing code not accepted. Sign in with the password.');
+    }
+    return signIn();
+  }
   if (d.status !== 'approved') { app.me = null; app.view = 'pending'; return pending(d); }
   app.me = d;
   await Promise.all([loadSessions(), loadApprovals()]);
