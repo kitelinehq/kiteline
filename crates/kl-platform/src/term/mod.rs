@@ -81,6 +81,12 @@ impl Key {
     }
 }
 
+/// Stop helper processes (the macOS terminal bridge). Call on shutdown.
+pub fn shutdown() {
+    #[cfg(target_os = "macos")]
+    terminal_app::shutdown();
+}
+
 /// Why a terminal cannot be typed into.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoSurface {

@@ -108,6 +108,7 @@ pub async fn serve(app: Arc<App>, opts: ServeOptions) -> anyhow::Result<()> {
     }
     let _ = std::fs::remove_file(app_socket);
     drop(_codex_server);
+    kl_platform::term::shutdown();
     Ok(())
 }
 

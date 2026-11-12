@@ -46,8 +46,12 @@ const stdin = $.NSFileHandle.fileHandleWithStandardInput;
 let buf = '';
 while (true) {
   const d = stdin.availableData;
-  if (d.length === 0) break;
-  buf += $.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding).js;
+  // EOF (Kiteline exited or died): stop. JXA gives NSData.length as a *string*, so compare as a number,
+  // and also stop on empty decoded text. (A strict `=== 0` never matched and the loop spun at full CPU.)
+  if (Number(d.length) === 0) break;
+  const chunk = $.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding).js;
+  if (!chunk) break;
+  buf += chunk;
   let i;
   while ((i = buf.indexOf("\n")) >= 0) {
     const line = buf.slice(0, i); buf = buf.slice(i + 1);
@@ -93,6 +97,14 @@ impl Worker {
 }
 
 static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
+
+/// Stop the bridge now (statics are never dropped at exit). It also exits by itself on EOF when
+/// Kiteline dies, but stopping it explicitly keeps shutdown clean.
+pub fn shutdown() {
+    if let Ok(mut w) = WORKER.lock() {
+        *w = None;
+    }
+}
 
 fn call(msg: Value, timeout: Duration) -> anyhow::Result<Value> {
     let mut guard = WORKER.lock().unwrap();
@@ -182,4 +194,36 @@ pub fn type_raw(tty: &str, text: &str) -> anyhow::Result<()> {
     let r = call(json!({ "app": "terminal", "op": "type", "tty": tty, "text": text }), Duration::from_secs(10))?;
     anyhow::ensure!(r["ok"] == true, "{}", r["err"].as_str().unwrap_or("type failed"));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bridge must exit when its input closes (parent exited or crashed), not spin.
+    #[test]
+    fn bridge_exits_when_parent_goes_away() {
+        let mut child = Command::new("/usr/bin/osascript")
+            .args(["-l", "JavaScript", "-e", WORKER_JS])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(800));
+        drop(child.stdin.take()); // what a dying parent does
+        let t0 = std::time::Instant::now();
+        let exited = loop {
+            if child.try_wait().unwrap().is_some() {
+                break true;
+            }
+            if t0.elapsed() > Duration::from_secs(3) {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(exited, "osascript bridge still running 3 s after EOF");
+    }
 }
