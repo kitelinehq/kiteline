@@ -1,4 +1,4 @@
-// Kiteline phone app (phase 1: read-only). Plain JS, no build step, no inline script (strict CSP).
+// Kiteline phone app. Plain JS, no build step, no inline script (strict CSP).
 'use strict';
 
 const $ = sel => document.querySelector(sel);
@@ -10,7 +10,14 @@ const STATE_RANK = { asking: 0, working: 1, open: 2, history: 3 };
 const app = {
   sessions: [], v: '', filter: 'all', query: '', showHistory: false,
   view: 'list', detailId: null, detailV: '', events: null, me: null,
+  approvals: [], approvalsV: '', screenTimer: null,
 };
+
+function newId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  return [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+}
 
 // ---------- DOM helpers (never innerHTML with data) ----------
 function h(tag, attrs, ...kids) {
@@ -147,10 +154,13 @@ function filtered() {
     (!q || [s.title, s.cwd, s.lastPrompt].some(x => (x || '').toLowerCase().includes(q))));
 }
 
+function stateOf(s) { return app.approvals.some(a => a.sessionId === s.id) ? 'asking' : s.liveState; }
+
 function sessionItem(s) {
+  const st = stateOf(s);
   return h('li', {}, h('button', { class: 'item', onclick: () => openSession(s.id) },
     h('div', { class: 'top' },
-      h('span', { class: `badge ${s.liveState}`, text: STATE_LABEL[s.liveState] || s.liveState }),
+      h('span', { class: `badge ${st}`, text: STATE_LABEL[st] || st }),
       h('span', { text: NAMES[s.harness] || s.harness }),
       h('span', { text: folder(s.cwd) }),
       h('span', { class: 'spacer' }),
@@ -178,10 +188,14 @@ function renderList() {
 function renderBody() {
   const body = $('#listbody');
   if (!body) return;
-  const list = filtered().sort((a, b) => (STATE_RANK[a.liveState] - STATE_RANK[b.liveState]) || (Date.parse(b.updatedAt) - Date.parse(a.updatedAt)));
+  const list = filtered().sort((a, b) => (STATE_RANK[stateOf(a)] - STATE_RANK[stateOf(b)]) || (Date.parse(b.updatedAt) - Date.parse(a.updatedAt)));
   const live = list.filter(s => s.liveState !== 'history');
   const hist = list.filter(s => s.liveState === 'history');
   const kids = [];
+  if (app.approvals.length) {
+    kids.push(h('div', { class: 'section', text: `Needs you (${app.approvals.length})` }));
+    kids.push(...app.approvals.map(a => approvalCard(a, true)));
+  }
   kids.push(h('div', { class: 'section', text: `Running (${live.length})` }));
   kids.push(live.length ? h('ul', { class: 'list' }, live.map(sessionItem))
     : h('p', { class: 'empty', text: 'No agent is running right now. Start Claude Code or Codex on the computer.' }));
@@ -204,11 +218,21 @@ async function loadSessions() {
 }
 
 async function openSession(id, push = true) {
-  app.view = 'detail'; app.detailId = id; app.detailV = '';
+  stopScreen();
+  app.view = 'detail'; app.detailId = id; app.detailV = ''; app.detailSession = null;
   if (push) history.pushState({ s: id }, '', `/?s=${encodeURIComponent(id)}`);
   const s = app.sessions.find(x => x.id === id);
   setTitle(s ? s.title : 'Session', true);
-  show(h('p', { class: 'muted center pad', text: 'Loading…' }));
+  // Built once; live updates only replace meta / messages / cards, never the composer.
+  app.d = {
+    meta: h('div', {}),
+    cards: h('div', { id: 'cards' }),
+    msgs: h('div', { class: 'msgs' }, h('p', { class: 'muted center pad', text: 'Loading…' })),
+    screen: h('div', { class: 'screen', hidden: true }),
+    composer: h('div', { class: 'composer', hidden: true }),
+  };
+  show(app.d.meta, app.d.msgs, app.d.screen, app.d.cards, app.d.composer);
+  renderCards();
   await loadDetail(true);
 }
 
@@ -216,24 +240,165 @@ async function loadDetail(first) {
   if (app.view !== 'detail') return;
   const r = await api(`/api/sessions/${encodeURIComponent(app.detailId)}?v=${encodeURIComponent(app.detailV)}`);
   if (r.status === 401 || r.status === 403) return boot();
-  if (r.status === 404) { show(h('p', { class: 'empty', text: 'This session is no longer listed.' })); return; }
+  if (r.status === 404) { app.d.msgs.replaceChildren(h('p', { class: 'empty', text: 'This session is no longer listed.' })); return; }
   if (!r.ok || r.body.same) return;
   app.detailV = r.body.v;
-  const { session: s, messages } = r.body;
+  const { session: s, messages, terminal } = r.body;
+  app.detailSession = s; app.terminal = terminal || { canType: false };
   setTitle(s.title, true);
-  const atBottom = window.innerHeight + window.scrollY >= document.body.scrollHeight - 40;
-  const meta = h('p', { class: 'meta' },
-    h('span', { class: `badge ${s.liveState}`, text: STATE_LABEL[s.liveState] }), ' ',
-    `${NAMES[s.harness] || s.harness} · ${s.cwd}${s.currentModel ? ' · ' + s.currentModel : ''}${s.tty ? ' · ' + s.tty : ''}`);
-  const msgs = h('div', { class: 'msgs' }, messages.length ? messages.map(m => h('div', { class: `msg ${m.role}` },
+  const atBottom = window.innerHeight + window.scrollY >= document.body.scrollHeight - 80;
+  renderMeta();
+  app.d.msgs.replaceChildren(...(messages.length ? messages.map(m => h('div', { class: `msg ${m.role}` },
     markdown(m.text), m.at ? h('time', { class: 'when', datetime: m.at, text: new Date(m.at).toLocaleString() }) : null))
-    : h('p', { class: 'empty', text: 'No messages yet.' }));
-  const note = h('p', { class: 'muted center', text: 'Sending messages from the phone comes in the next version.' });
-  show(meta, msgs, note);
+    : [h('p', { class: 'empty', text: 'No messages yet.' })]));
+  renderComposer();
   if (first || atBottom) window.scrollTo(0, document.body.scrollHeight);
 }
 
+function renderMeta() {
+  const s = app.detailSession;
+  if (!s || !app.d) return;
+  const st = stateOf(s);
+  app.d.meta.replaceChildren(h('p', { class: 'meta' },
+    h('span', { class: `badge ${st}`, text: STATE_LABEL[st] }), ' ',
+    `${NAMES[s.harness] || s.harness} · ${s.cwd}${s.currentModel ? ' · ' + s.currentModel : ''}${s.tty ? ' · ' + s.tty : ''}`));
+}
+
+// ---------- Composer: send, stop, live screen ----------
+function renderComposer() {
+  const c = app.d.composer;
+  const t = app.terminal || {};
+  const s = app.detailSession;
+  c.hidden = false;
+  if (!t.canType) {
+    c.replaceChildren(h('p', { class: 'muted small', text: s && s.liveState === 'history' ? 'Not running. Start it on the computer to send messages.' : (t.reason || 'Read-only.') }));
+    return;
+  }
+  if (c.dataset.ready === app.detailId) { updateComposerState(); return; }
+  c.dataset.ready = app.detailId;
+  const draftKey = `kl_draft_${app.detailId}`;
+  let draft = '';
+  try { draft = localStorage.getItem(draftKey) || ''; } catch { /* storage off */ }
+  const ta = h('textarea', { id: 'msg', rows: 2, placeholder: `Message ${NAMES[s.harness] || 'the agent'}…`, 'aria-label': 'Message' });
+  ta.value = draft;
+  ta.addEventListener('input', () => { try { localStorage.setItem(draftKey, ta.value); } catch { /* */ } });
+  const status = h('p', { class: 'sendstatus', role: 'status' });
+  const send = h('button', { class: 'btn send', type: 'submit' }, 'Send');
+  const stop = h('button', { class: 'btn secondary', type: 'button', id: 'stop', onclick: () => key('escape', status) }, 'Stop');
+  const scr = h('button', { class: 'btn secondary', type: 'button', onclick: toggleScreen }, 'Screen');
+  let pendingId = null, pendingText = null;
+  const form = h('form', {
+    onsubmit: async e => {
+      e.preventDefault();
+      const text = ta.value;
+      if (!text.trim()) return;
+      // Same text after a failure reuses the delivery id: the server never types it twice.
+      if (text !== pendingText) { pendingId = newId(); pendingText = text; }
+      send.disabled = true; status.className = 'sendstatus'; status.textContent = 'Sending…';
+      let r;
+      try { r = await api(`/api/sessions/${encodeURIComponent(app.detailId)}/send`, { method: 'POST', body: JSON.stringify({ text, deliveryId: pendingId }) }); }
+      catch { r = { ok: false, body: { error: 'No connection. Tap Send again: it will not be sent twice.' } }; }
+      send.disabled = false;
+      if (r.ok) {
+        status.textContent = r.body.status === 'delivered' ? 'Delivered ✓' : 'Sent (not confirmed yet)';
+        ta.value = ''; pendingId = null; pendingText = null;
+        try { localStorage.removeItem(draftKey); } catch { /* */ }
+        setTimeout(() => loadDetail(false), 800);
+      } else {
+        status.className = 'sendstatus err';
+        status.textContent = r.body.error || `Not sent (${r.status})`;
+      }
+    },
+  }, ta, h('div', { class: 'row' }, stop, scr, h('span', { class: 'spacer' }), send), status);
+  c.replaceChildren(form);
+  updateComposerState();
+}
+
+function updateComposerState() {
+  const stop = $('#stop');
+  if (stop) stop.hidden = !app.detailSession || app.detailSession.liveState !== 'working';
+}
+
+async function key(k, status) {
+  const r = await api(`/api/sessions/${encodeURIComponent(app.detailId)}/key`, { method: 'POST', body: JSON.stringify({ key: k }) });
+  if (status) { status.className = r.ok ? 'sendstatus' : 'sendstatus err'; status.textContent = r.ok ? (k === 'escape' ? 'Stop sent' : '') : (r.body.error || 'Key not sent'); }
+  if (app.screenTimer) loadScreen();
+}
+
+function stopScreen() { if (app.screenTimer) { clearInterval(app.screenTimer); app.screenTimer = null; } }
+
+function toggleScreen() {
+  const el = app.d.screen;
+  if (!el.hidden) { el.hidden = true; stopScreen(); return; }
+  el.hidden = false;
+  el.replaceChildren(h('p', { class: 'muted small', text: 'Reading the terminal…' }));
+  loadScreen();
+  app.screenTimer = setInterval(() => { if (document.visibilityState === 'visible') loadScreen(); }, 1500);
+}
+
+async function loadScreen() {
+  if (app.view !== 'detail') return stopScreen();
+  const r = await api(`/api/sessions/${encodeURIComponent(app.detailId)}/screen`);
+  const el = app.d.screen;
+  if (!r.ok) { el.replaceChildren(h('p', { class: 'err', text: r.body.error || 'Cannot read the terminal.' })); return; }
+  const pre = h('pre', { class: 'term', text: r.body.text });
+  const keys = r.body.keys ? h('div', { class: 'keys' },
+    [['↑', 'up'], ['↓', 'down'], ['Enter', 'enter'], ['Esc', 'escape'], ['1', '1'], ['2', '2'], ['3', '3'], ['Tab', 'tab']]
+      .map(([label, k]) => h('button', { class: 'key', type: 'button', onclick: () => key(k) }, label)))
+    : h('p', { class: 'muted small', text: `${r.body.kind}: whole messages only (no single keys).` });
+  el.replaceChildren(pre, keys);
+  pre.scrollTop = pre.scrollHeight;
+}
+
+// ---------- Approvals ----------
+function approvalCard(a, withSession) {
+  const s = app.sessions.find(x => x.id === a.sessionId);
+  const status = h('p', { class: 'sendstatus', role: 'status' });
+  const reason = h('input', { type: 'text', placeholder: 'Reason (optional, shown to the agent)', 'aria-label': 'Deny reason' });
+  const answer = async (decision, btns) => {
+    btns.forEach(b => { b.disabled = true; });
+    const r = await api(`/api/approvals/${encodeURIComponent(a.id)}`, { method: 'POST', body: JSON.stringify({ decision, message: reason.value }) });
+    if (r.ok) status.textContent = decision === 'allow' ? 'Allowed ✓' : 'Denied';
+    else { status.className = 'sendstatus err'; status.textContent = r.body.error || `Failed (${r.status})`; }
+    loadApprovals();
+  };
+  const allow = h('button', { class: 'btn allow', type: 'button' }, 'Allow');
+  const deny = h('button', { class: 'btn danger', type: 'button' }, 'Deny');
+  allow.addEventListener('click', () => answer('allow', [allow, deny]));
+  deny.addEventListener('click', () => answer('deny', [allow, deny]));
+  return h('section', { class: 'card approval', 'data-id': a.id },
+    h('div', { class: 'top' }, h('span', { class: 'badge asking', text: 'Approve?' }), h('strong', { text: a.tool }), h('span', { class: 'spacer' }), h('span', { class: 'muted', text: ago(a.createdAt) })),
+    withSession ? h('button', { class: 'linkish', type: 'button', onclick: () => openSession(a.sessionId) }, `${NAMES[a.harness] || a.harness} · ${s ? s.title : folder(a.cwd)}`) : null,
+    h('pre', { class: 'cmd' }, h('code', { text: a.summary || a.tool })),
+    a.detail && a.detail !== 'null' ? h('details', {}, h('summary', { text: 'Details' }), h('pre', {}, h('code', { text: a.detail }))) : null,
+    a.mode && a.mode !== 'default' ? h('p', { class: 'muted small', text: `Permission mode: ${a.mode}` }) : null,
+    reason, h('div', { class: 'row' }, deny, h('span', { class: 'spacer' }), allow), status);
+}
+
+function renderCards() {
+  if (app.view === 'list') return renderBody();
+  if (app.view !== 'detail' || !app.d) return;
+  renderMeta();
+  const mine = app.approvals.filter(a => a.sessionId === app.detailId);
+  const have = [...app.d.cards.querySelectorAll('.approval')].map(c => c.dataset.id).join();
+  if (have === mine.map(a => a.id).join()) return; // keep typed reasons
+  app.d.cards.replaceChildren(...mine.map(a => approvalCard(a, false)));
+  if (mine.length && app.d.cards.scrollIntoView) app.d.cards.scrollIntoView({ block: 'nearest' });
+}
+
+async function loadApprovals() {
+  const r = await api('/api/approvals');
+  if (!r.ok) return;
+  if (r.body.v === app.approvalsV) return;
+  const before = app.approvals.length;
+  app.approvals = r.body.approvals || [];
+  app.approvalsV = r.body.v;
+  renderCards();
+  if (app.approvals.length > before && navigator.vibrate) navigator.vibrate(80);
+}
+
 async function settings() {
+  stopScreen();
   app.view = 'settings';
   history.pushState({ settings: 1 }, '', '/?settings');
   setTitle('Settings', true);
@@ -247,7 +412,7 @@ async function settings() {
     h('section', { class: 'card' }, h('h2', { text: 'Devices' }), ...devices,
       h('p', { class: 'muted' }, 'Remove a device on the computer with ', h('code', { text: 'kl devices revoke <id>' }), '.')),
     !standalone ? h('section', { class: 'card' }, h('h2', { text: 'Add to Home Screen' }),
-      h('p', { text: ios ? 'In Safari: Share → Add to Home Screen. Notifications (next version) only work from the Home Screen app.' : 'Browser menu → Install app / Add to Home screen.' })) : null,
+      h('p', { text: ios ? 'In Safari: Share → Add to Home Screen. Notifications (coming) only work from the Home Screen app.' : 'Browser menu → Install app / Add to Home screen.' })) : null,
     h('section', { class: 'card' }, h('dl', { class: 'kv' },
       h('dt', { text: 'Version' }), h('dd', { text: app.version || '' }),
       h('dt', { text: 'Connection' }), h('dd', { text: location.origin }))),
@@ -263,6 +428,7 @@ function route() {
   const q = new URLSearchParams(location.search);
   if (q.get('s')) return openSession(q.get('s'), false);
   if (q.has('settings')) return settings();
+  stopScreen();
   app.view = 'list';
   renderList();
 }
@@ -275,6 +441,7 @@ function startPolling() {
   app.poll = setInterval(() => {
     if (document.visibilityState !== 'visible' || !app.me) return;
     loadSessions();
+    loadApprovals();
     if (app.view === 'detail') loadDetail(false);
   }, 3000);
 }
@@ -292,6 +459,10 @@ function listen() {
     if (app.poll) { clearInterval(app.poll); app.poll = null; }
     if (e.data !== app.v) loadSessions().then(() => app.view === 'detail' && loadDetail(false));
   });
+  es.addEventListener('approvals', e => {
+    app.gotEvent = true;
+    if (e.data !== app.approvalsV) loadApprovals();
+  });
   es.addEventListener('error', () => {
     setConn('offline');
     if (es.readyState === EventSource.CLOSED) { app.events = null; setTimeout(boot, 5000); }
@@ -299,7 +470,7 @@ function listen() {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && app.me) { loadSessions(); if (app.view === 'detail') loadDetail(false); }
+  if (document.visibilityState === 'visible' && app.me) { loadSessions(); loadApprovals(); if (app.view === 'detail') loadDetail(false); }
 });
 window.addEventListener('popstate', () => app.me && route());
 $('#back').addEventListener('click', back);
@@ -317,7 +488,7 @@ async function boot() {
   if (!d) { app.me = null; app.view = 'signin'; return signIn(); }
   if (d.status !== 'approved') { app.me = null; app.view = 'pending'; return pending(d); }
   app.me = d;
-  await loadSessions();
+  await Promise.all([loadSessions(), loadApprovals()]);
   route();
   listen();
 }

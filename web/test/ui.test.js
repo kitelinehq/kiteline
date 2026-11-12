@@ -2,6 +2,7 @@
 // Run: (cd web/test && npm install && node ui.test.js)   needs target/debug/kl built.
 import { JSDOM, ResourceLoader } from 'jsdom';
 import { spawn, execFileSync } from 'node:child_process';
+import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -69,6 +70,8 @@ const dom_jar = {};
 fixture();
 execFileSync(KL, ['setup', '--password-stdin'], { env, input: 'correct horse\n' });
 const server = spawn(KL, ['serve', '--port', String(PORT)], { env, stdio: ['ignore', 'inherit', 'inherit'] });
+process.on('exit', () => server.kill('SIGKILL'));
+process.on('uncaughtException', e => { console.log(`FAIL  uncaught: ${e.stack}`); process.exit(1); });
 try {
   await until(async () => true, 'start', 100);
   for (let i = 0; i < 100; i++) { try { if ((await fetch(`${BASE}/api/health`)).ok) break; } catch {} await sleep(100); }
@@ -140,6 +143,32 @@ try {
     assert.ok(v, 'server rescanned');
     dom.window.__es.emit('sessions', v);
     await until(() => doc.querySelectorAll('.msg').length === 3, 'third message', 5000);
+  });
+
+  await step('history session: composer explains it is not running', async () => {
+    await until(() => /Not running/.test(doc.querySelector('.composer')?.textContent || ''), 'composer note');
+    assert.equal(doc.querySelector('#msg'), null, 'no message box for a session that is not running');
+  });
+
+  await step('approval: hook event → card on the phone → Allow reaches the waiting hook', async () => {
+    const sock = net.createConnection(path.join(root, 'data', 'kl.sock'));
+    let reply = '';
+    sock.on('data', d => { reply += d; });
+    await new Promise(r => sock.on('connect', r));
+    sock.write(JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: 'abc', cwd: '/work/app', permission_mode: 'default',
+      tool_name: 'Bash', tool_input: { command: 'npm test -- --watch=false' }, transcript_path: '/secret/x.jsonl' }) + '\n');
+    await sleep(300);
+    dom.window.__es.emit('approvals', 'new');
+    const card = await until(() => doc.querySelector('.approval'), 'approval card');
+    assert.match(card.textContent, /npm test -- --watch=false/);
+    assert.doesNotMatch(card.textContent, /secret/);
+    assert.match(doc.querySelector('.meta').textContent, /Needs you/, 'session marked as needing you');
+    [...card.querySelectorAll('button')].find(b => b.textContent === 'Allow').click();
+    await until(() => reply.includes('allow'), 'hook got the answer');
+    assert.deepEqual(JSON.parse(reply).hookSpecificOutput.decision, { behavior: 'allow' });
+    sock.destroy();
+    dom.window.__es.emit('approvals', 'done');
+    await until(() => !doc.querySelector('.approval'), 'card gone');
   });
 
   await step('settings lists this phone; sign out returns to sign-in', async () => {

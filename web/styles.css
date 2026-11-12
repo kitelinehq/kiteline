@@ -2,7 +2,7 @@
   --bg: #f5f6f8; --card: #ffffff; --fg: #121820; --muted: #5d6673; --line: #e2e5ea;
   --accent: #1f5fa8; --accent-fg: #ffffff; --bar: #0f2a47; --bar-fg: #ffffff;
   --ask: #b45309; --ask-bg: #fff4e5; --work: #1f5fa8; --work-bg: #e8f0fb; --open: #137333; --open-bg: #e7f5ec;
-  --user-bg: #e8f0fb; --code-bg: #f0f2f5; --danger: #b3261e;
+  --user-bg: #e8f0fb; --code-bg: #f0f2f5; --danger: #b3261e; --ok: #137333; --term-bg: #0d1117; --term-fg: #d7dde5;
   --radius: 12px; --tap: 44px;
   color-scheme: light dark;
 }
@@ -11,7 +11,7 @@
     --bg: #0d1117; --card: #161b22; --fg: #e6e9ee; --muted: #9aa4b2; --line: #2a313b;
     --accent: #6ea8ff; --accent-fg: #0d1117; --bar: #0b1f36; --bar-fg: #e6e9ee;
     --ask: #f3a64a; --ask-bg: #33240f; --work: #6ea8ff; --work-bg: #13233a; --open: #6dd58c; --open-bg: #12291b;
-    --user-bg: #13233a; --code-bg: #1d232c; --danger: #ff8a80;
+    --user-bg: #13233a; --code-bg: #1d232c; --danger: #ff8a80; --ok: #6dd58c;
   }
 }
 * { box-sizing: border-box; }
@@ -24,14 +24,14 @@ body { font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui,
 }
 .bar h1 { flex: 1; margin: 0; font-size: 18px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .icon-btn { min-width: var(--tap); min-height: 36px; border: 0; border-radius: 8px; background: transparent; color: inherit; font-size: 24px; line-height: 1; cursor: pointer; }
-.icon-btn:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.icon-btn:focus-visible, button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .conn { font-size: 12px; opacity: .8; }
 main { max-width: 760px; margin: 0 auto; padding: 12px max(12px, env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); }
 .pad { padding: 16px; } .center { text-align: center; } .muted { color: var(--muted); }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; margin: 12px 0; }
 .card h2 { margin: 0 0 8px; font-size: 20px; }
 label { display: block; font-weight: 600; margin: 12px 0 6px; }
-input[type=password], input[type=search], input[type=text] {
+input[type=password], input[type=search], input[type=text], textarea {
   width: 100%; min-height: var(--tap); padding: 10px 12px; font: inherit; color: var(--fg);
   background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
 }
@@ -75,3 +75,22 @@ pre code { background: none; padding: 0; }
 .dev { display: flex; align-items: center; gap: 8px; padding: 10px 0; border-top: 1px solid var(--line); }
 .dev:first-child { border-top: 0; }
 @media (prefers-reduced-motion: no-preference) { .item { transition: transform .08s ease; } .item:active { transform: scale(.99); } }
+
+/* Phase 2: composer, approvals, live screen */
+.composer { position: sticky; bottom: 0; z-index: 1; margin: 12px -4px 0; padding: 10px 4px calc(10px + env(safe-area-inset-bottom)); background: var(--bg); border-top: 1px solid var(--line); }
+.composer textarea { display: block; resize: vertical; min-height: 64px; max-height: 40vh; line-height: 1.4; margin-bottom: 8px; }
+.btn.send { min-width: 96px; }
+.btn.allow { background: var(--ok); color: #fff; min-width: 110px; }
+.sendstatus { margin: 6px 2px 0; min-height: 1.3em; font-size: 14px; color: var(--muted); }
+.sendstatus.err { color: var(--danger); }
+.small { font-size: 13px; }
+.approval { border-color: var(--ask); }
+.approval .top { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.approval .cmd { margin: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 30vh; overflow-y: auto; }
+.approval details pre { max-height: 40vh; overflow: auto; }
+.approval input { margin: 4px 0 10px; }
+.linkish { display: block; border: 0; background: none; padding: 0; color: var(--accent); font: inherit; font-size: 14px; text-align: left; cursor: pointer; }
+.screen { margin: 12px 0; }
+.term { background: var(--term-bg); color: var(--term-fg); font-size: 11px; line-height: 1.3; max-height: 55vh; overflow: auto; white-space: pre; }
+.keys { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.key { min-width: 48px; min-height: var(--tap); border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: var(--fg); font: inherit; font-weight: 600; cursor: pointer; }
