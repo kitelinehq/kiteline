@@ -67,10 +67,9 @@ pub fn run(paths: &Paths, config: &Config) -> bool {
     #[cfg(target_os = "linux")]
     match crate::service::linger_enabled() {
         Some(true) => r.pass("lingering on (service runs without a login session)"),
-        Some(false) => r.warn(
-            "lingering off: the service stops at logout",
-            &format!("sudo loginctl enable-linger {}", crate::service::username()),
-        ),
+        Some(false) => {
+            r.warn("lingering off: the service stops at logout", &format!("sudo loginctl enable-linger {}", crate::service::username()))
+        }
         None => r.info("could not check lingering (no loginctl)"),
     }
 

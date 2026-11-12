@@ -20,11 +20,20 @@ pub struct Config {
     pub scan_interval_secs: u64,
     /// Hide sessions not updated for this many days (0 = show all).
     pub history_days: u32,
+    /// How long a tool approval waits for the phone before the desk dialog is left to decide alone.
+    pub approval_wait_secs: u64,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { port: DEFAULT_PORT, lan: false, lan_port: DEFAULT_PORT + 1, scan_interval_secs: 3, history_days: 30 }
+        Config {
+            port: DEFAULT_PORT,
+            lan: false,
+            lan_port: DEFAULT_PORT + 1,
+            scan_interval_secs: 3,
+            history_days: 30,
+            approval_wait_secs: 570,
+        }
     }
 }
 

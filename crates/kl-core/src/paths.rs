@@ -59,6 +59,10 @@ impl Paths {
     pub fn runtime_file(&self) -> PathBuf {
         self.data.join("runtime.json")
     }
+    /// Unix socket the agent hooks (`kl hook`) write events to. Owner-only, inside the 0700 data dir.
+    pub fn socket(&self) -> PathBuf {
+        self.data.join("kl.sock")
+    }
     /// Stable copy of the binary that the service runs (spike 9: TCC keys bare binaries by real path).
     pub fn service_bin(&self) -> PathBuf {
         self.data.join("bin").join("kiteline")

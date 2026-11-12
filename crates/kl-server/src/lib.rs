@@ -5,6 +5,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod hooks;
 pub mod security;
 pub mod state;
 pub mod tls;
@@ -29,6 +30,8 @@ pub fn router(app: Arc<App>, https: bool) -> Router {
         .route("/api/sessions", get(api::sessions))
         .route("/api/sessions/{id}", get(api::session_detail))
         .route("/api/devices", get(api::devices))
+        .route("/api/approvals", get(api::approvals))
+        .route("/api/approvals/{id}", post(api::decide))
         .route("/api/events", get(api::events));
     Router::new()
         .merge(api)
@@ -49,6 +52,9 @@ pub struct ServeOptions {
 
 /// Run until Ctrl-C / SIGTERM.
 pub async fn serve(app: Arc<App>, opts: ServeOptions) -> anyhow::Result<()> {
+    let app_socket = app.paths.socket();
+    let hook_socket = hooks::bind(&app.paths.socket())?;
+    tokio::spawn(hooks::serve(app.clone(), hook_socket));
     tokio::spawn(state::scanner(app.clone()));
     let local: SocketAddr = ([127, 0, 0, 1], opts.port).into();
     let listener = tokio::net::TcpListener::bind(local)
@@ -79,6 +85,7 @@ pub async fn serve(app: Arc<App>, opts: ServeOptions) -> anyhow::Result<()> {
     } else {
         local_srv.await?;
     }
+    let _ = std::fs::remove_file(app_socket);
     Ok(())
 }
 

@@ -8,9 +8,10 @@ use kl_core::{Config, LiveState, Paths, Session};
 use kl_parsers::Discovery;
 use kl_platform::{apply_live_state, LiveProbe};
 use sha2::{Digest, Sha256};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 
 use crate::auth::AuthState;
+use crate::hooks::Hub;
 
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
@@ -30,6 +31,10 @@ pub struct App {
     pub changes: broadcast::Sender<String>,
     /// Optional: skip the process probe (tests).
     pub probe_processes: bool,
+    /// Hook events and pending approvals.
+    pub hub: Hub,
+    /// Rescan now (a hook said something changed).
+    pub wake: Notify,
 }
 
 pub fn version_of<T: serde::Serialize>(value: &T) -> String {
@@ -52,6 +57,8 @@ impl App {
             snapshot: RwLock::new(Snapshot::default()),
             changes,
             probe_processes: true,
+            hub: Hub::default(),
+            wake: Notify::new(),
         })
     }
 
@@ -115,6 +122,10 @@ pub async fn scanner(app: Arc<App>) {
             Ok(changed) => tracing::debug!(changed, ms = started.elapsed().as_millis() as u64, "scan"),
             Err(e) => tracing::error!("scan panicked: {e}"),
         }
-        tokio::time::sleep(every).await;
+        tokio::select! {
+            _ = tokio::time::sleep(every) => {}
+            // Hooks fire in bursts; a short pause lets the agent finish writing before we read.
+            _ = app.wake.notified() => tokio::time::sleep(Duration::from_millis(150)).await,
+        }
     }
 }

@@ -17,6 +17,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::{Stream, StreamExt};
 
 use crate::auth::{Device, DeviceStatus, SignIn, COOKIE, SESSION_DAYS};
+use crate::hooks::Decision;
 use crate::security::{client_ip, is_https, peer_of, Https};
 use crate::state::{version_of, App};
 
@@ -193,10 +194,48 @@ pub async fn devices(State(app): State<AppState>, Authed(me): Authed) -> Json<Va
     Json(json!({ "devices": list }))
 }
 
-/// Server-sent events: `sessions` with the new version whenever the snapshot changes.
+pub async fn approvals(State(app): State<AppState>, Authed(_): Authed) -> Json<Value> {
+    let list = app.hub.list();
+    Json(json!({ "v": crate::state::version_of(&list), "approvals": list }))
+}
+
+#[derive(Deserialize)]
+pub struct DecideBody {
+    decision: String,
+    #[serde(default)]
+    message: String,
+}
+
+/// Allow or deny a pending tool call. Only approved devices reach this (the hook socket cannot answer).
+pub async fn decide(State(app): State<AppState>, Authed(me): Authed, Path(id): Path<String>, Json(body): Json<DecideBody>) -> Response {
+    let decision = match body.decision.as_str() {
+        "allow" => Decision::Allow,
+        "deny" => {
+            let msg = body.message.trim();
+            let msg = if msg.is_empty() { "Denied from phone." } else { msg };
+            Decision::Deny(kl_parsers::text::truncate_chars(msg, 2000))
+        }
+        _ => return err(StatusCode::BAD_REQUEST, "decision must be allow or deny"),
+    };
+    match app.hub.decide(&id, decision.clone()) {
+        Ok(a) => {
+            tracing::info!(device = %me.id, session = %a.session_id, tool = %a.tool, allow = matches!(decision, Decision::Allow), "approval answered from phone");
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(_) => err(StatusCode::GONE, "already answered on the computer, or expired"),
+    }
+}
+
+/// Server-sent events: `sessions` (snapshot version) and `approvals` (approvals-list version) on change.
 pub async fn events(State(app): State<AppState>, Authed(_): Authed) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let current = app.snapshot.read().unwrap().version.clone();
-    let first = tokio_stream::once(Ok(Event::default().event("sessions").data(current)));
-    let rest = BroadcastStream::new(app.changes.subscribe()).filter_map(|v| v.ok()).map(|v| Ok(Event::default().event("sessions").data(v)));
-    Sse::new(first.chain(rest)).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("ping"))
+    let first = tokio_stream::iter([
+        Ok(Event::default().event("sessions").data(current)),
+        Ok(Event::default().event("approvals").data(app.hub.version())),
+    ]);
+    let sessions =
+        BroadcastStream::new(app.changes.subscribe()).filter_map(|v| v.ok()).map(|v| Ok(Event::default().event("sessions").data(v)));
+    let approvals =
+        BroadcastStream::new(app.hub.changes.subscribe()).filter_map(|v| v.ok()).map(|v| Ok(Event::default().event("approvals").data(v)));
+    Sse::new(first.chain(sessions.merge(approvals))).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("ping"))
 }

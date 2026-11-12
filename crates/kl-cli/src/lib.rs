@@ -2,6 +2,7 @@
 
 mod client;
 mod doctor;
+pub mod hooks;
 mod qr;
 pub mod service;
 mod tunnel;
@@ -73,10 +74,42 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Claude Code hooks: approvals on the phone, instant "done" and "arrived" signals.
+    Hooks {
+        #[command(subcommand)]
+        action: Option<HooksCmd>,
+    },
+    /// Run as a Claude Code hook (reads the event on stdin). Installed by `kl hooks install`.
+    #[command(hide = true)]
+    Hook,
     /// Change the phone password.
     Password {
         #[arg(long)]
         password_stdin: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum HooksCmd {
+    /// Show whether the hooks are installed.
+    Status {
+        #[arg(long)]
+        settings: Option<std::path::PathBuf>,
+    },
+    /// Add Kiteline's hooks to ~/.claude/settings.json (merges; keeps a backup).
+    Install {
+        /// Use this settings file instead (e.g. a project's .claude/settings.json).
+        #[arg(long)]
+        settings: Option<std::path::PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove only Kiteline's hooks.
+    Uninstall {
+        #[arg(long)]
+        settings: Option<std::path::PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -153,6 +186,18 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 Ok(())
             } else {
                 Err(anyhow::anyhow!("doctor found problems (see ✗ above)"))
+            }
+        }
+        Cmd::Hook => {
+            hooks::run_hook();
+            Ok(())
+        }
+        Cmd::Hooks { action } => {
+            let (paths, config) = load()?;
+            match action.unwrap_or(HooksCmd::Status { settings: None }) {
+                HooksCmd::Status { settings } => hooks::status(&paths, settings),
+                HooksCmd::Install { settings, dry_run } => hooks::install(&paths, &config, settings, dry_run),
+                HooksCmd::Uninstall { settings, dry_run } => hooks::uninstall(&paths, settings, dry_run),
             }
         }
         Cmd::Install { dry_run } => {
