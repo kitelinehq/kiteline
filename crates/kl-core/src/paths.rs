@@ -63,6 +63,10 @@ impl Paths {
     pub fn socket(&self) -> PathBuf {
         self.data.join("kl.sock")
     }
+    /// Shared `codex app-server` socket (`kl codex` connects the desk TUI here).
+    pub fn codex_socket(&self) -> PathBuf {
+        self.data.join("codex.sock")
+    }
     /// Stable copy of the binary that the service runs (spike 9: TCC keys bare binaries by real path).
     pub fn service_bin(&self) -> PathBuf {
         self.data.join("bin").join("kiteline")

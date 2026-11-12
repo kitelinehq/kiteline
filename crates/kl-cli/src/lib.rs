@@ -79,6 +79,10 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<HooksCmd>,
     },
+    /// Start Codex connected to Kiteline's shared Codex server (phone approvals + sending).
+    /// Extra arguments go to `codex`.
+    #[command(trailing_var_arg = true, allow_hyphen_values = true)]
+    Codex { args: Vec<String> },
     /// Run as a Claude Code hook (reads the event on stdin). Installed by `kl hooks install`.
     #[command(hide = true)]
     Hook,
@@ -188,6 +192,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 Err(anyhow::anyhow!("doctor found problems (see ✗ above)"))
             }
         }
+        Cmd::Codex { args } => {
+            let (paths, _) = load()?;
+            codex_desk(&paths, args)
+        }
         Cmd::Hook => {
             hooks::run_hook();
             Ok(())
@@ -209,6 +217,21 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             service::uninstall(&paths, dry_run)
         }
     }
+}
+
+/// Replace this process with `codex --remote unix://… -C <cwd> <args>` (or plain `codex` when
+/// Kiteline's Codex server is not running).
+fn codex_desk(paths: &Paths, args: Vec<String>) -> anyhow::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let sock = paths.codex_socket();
+    let mut cmd = std::process::Command::new("codex");
+    if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+        cmd.arg("--remote").arg(format!("unix://{}", sock.display())).arg("-C").arg(std::env::current_dir()?);
+    } else {
+        eprintln!("Kiteline's Codex server is not running (start `kl serve` or `kl install`); starting plain codex.");
+    }
+    cmd.args(args);
+    Err(anyhow::anyhow!("cannot start codex: {}", cmd.exec()))
 }
 
 fn setup(password_stdin: bool) -> anyhow::Result<()> {

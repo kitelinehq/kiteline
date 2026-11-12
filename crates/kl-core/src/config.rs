@@ -25,6 +25,9 @@ pub struct Config {
     /// A one-time pairing QR/link signs the phone in without the password (scanning a code shown on
     /// this computer's screen already proves presence). Set false to also require the password.
     pub pair_without_password: bool,
+    /// Run a shared `codex app-server` (when Codex is installed) so `kl codex` sessions get phone
+    /// approvals and sending without typing.
+    pub codex_server: bool,
 }
 
 impl Default for Config {
@@ -37,6 +40,7 @@ impl Default for Config {
             history_days: 30,
             approval_wait_secs: 570,
             pair_without_password: true,
+            codex_server: true,
         }
     }
 }

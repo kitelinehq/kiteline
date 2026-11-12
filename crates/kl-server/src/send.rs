@@ -147,6 +147,17 @@ pub async fn send(app: Arc<App>, session_id: &str, text: String, delivery_id: &s
 }
 
 async fn send_locked(app: &Arc<App>, session: Session, text: String, delivery_id: &str) -> Result<Value, Refused> {
+    // Codex thread on the shared server: no typing needed.
+    if session.harness == kl_core::Harness::Codex && app.codex.has_thread(&session.native_id) {
+        app.codex
+            .start_turn(&session.native_id, &text)
+            .await
+            .map_err(|e| refuse(502, "codex", format!("Codex refused the message: {e}")))?;
+        tracing::info!(session = %session.id, bytes = text.len(), "sent to Codex server from phone");
+        let v = json!({ "status": "delivered", "via": "Codex server" });
+        app.deliveries.remember(delivery_id, &v);
+        return Ok(v);
+    }
     let mut events = app.hub.events.subscribe(); // before typing, so the hook can't be missed
     let before = norm(&session.last_prompt);
     let (s2, t2) = (session.clone(), text.clone());
@@ -177,6 +188,14 @@ async fn send_locked(app: &Arc<App>, session: Session, text: String, delivery_id
     let v = json!({ "status": if delivered { "delivered" } else { "sent" }, "via": via });
     app.deliveries.remember(delivery_id, &v);
     Ok(v)
+}
+
+/// What the phone may do with this session (shared Codex server first, then its terminal).
+pub fn session_info(app: &App, s: &Session) -> Value {
+    if s.harness == kl_core::Harness::Codex && app.codex.has_thread(&s.native_id) {
+        return json!({ "kind": "Codex server", "canType": true, "keys": false });
+    }
+    terminal_info(s)
 }
 
 /// What the phone may do with this session's terminal.

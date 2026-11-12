@@ -182,7 +182,8 @@ pub async fn session_detail(
 ) -> Response {
     let Some(session) = app.session(&id) else { return err(StatusCode::NOT_FOUND, "no such session") };
     let s2 = session.clone();
-    let (messages, terminal) = tokio::task::spawn_blocking(move || (kl_parsers::messages(&s2), crate::send::terminal_info(&s2)))
+    let a2 = app.clone();
+    let (messages, terminal) = tokio::task::spawn_blocking(move || (kl_parsers::messages(&s2), crate::send::session_info(&a2, &s2)))
         .await
         .unwrap_or_else(|_| (Vec::new(), Value::Null));
     let body = json!({ "session": session, "messages": messages, "terminal": terminal });

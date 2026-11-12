@@ -31,6 +31,9 @@ base64.workspace = true
 rust-embed.workspace = true
 mime_guess.workspace = true
 libc.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+dirs.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

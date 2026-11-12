@@ -49,6 +49,10 @@ pub fn classify(p: &ProcInfo) -> Option<Harness> {
     if matches!(base(exe), "tmux" | "zellij" | "screen" | "kiteline" | "kl" | "bash" | "zsh" | "sh" | "fish" | "login" | "sshd") {
         return None;
     }
+    // Background servers (e.g. Kiteline's shared `codex app-server`) are not a session's terminal.
+    if p.argv.iter().any(|a| a == "app-server") {
+        return None;
+    }
     if let Some(h) = by_name(base(&p.comm)).or_else(|| by_name(base(exe))) {
         return Some(h);
     }
@@ -123,5 +127,6 @@ mod tests {
         assert_eq!(classify(&p("zsh", "/bin/zsh", &["-zsh"])), None);
         assert_eq!(classify(&p("node", "/usr/bin/node", &["node", "server.js"])), None);
         assert_eq!(classify(&p("vim", "/usr/bin/vim", &["vim", "claude.md"])), None);
+        assert_eq!(classify(&p("codex", "/opt/codex", &["codex", "app-server", "--listen", "unix:///x"])), None);
     }
 }

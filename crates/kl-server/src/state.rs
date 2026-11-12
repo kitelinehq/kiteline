@@ -37,6 +37,8 @@ pub struct App {
     pub wake: Notify,
     /// Phone → terminal deliveries (idempotency + one at a time per session).
     pub deliveries: crate::send::Deliveries,
+    /// Link to the shared Codex app-server.
+    pub codex: crate::codex::Codex,
 }
 
 pub fn version_of<T: serde::Serialize>(value: &T) -> String {
@@ -62,6 +64,7 @@ impl App {
             hub: Hub::default(),
             wake: Notify::new(),
             deliveries: Default::default(),
+            codex: Default::default(),
         })
     }
 

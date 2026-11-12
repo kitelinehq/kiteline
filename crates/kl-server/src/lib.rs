@@ -5,6 +5,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod codex;
 pub mod hooks;
 pub mod security;
 pub mod send;
@@ -60,6 +61,20 @@ pub async fn serve(app: Arc<App>, opts: ServeOptions) -> anyhow::Result<()> {
     let hook_socket = hooks::bind(&app.paths.socket())?;
     tokio::spawn(hooks::serve(app.clone(), hook_socket));
     tokio::spawn(state::scanner(app.clone()));
+    let codex_bin = if app.config.codex_server { kl_platform::term::find_program("codex") } else { None };
+    let _codex_server = match codex_bin {
+        Some(bin) => {
+            let sock = app.paths.codex_socket();
+            let child = codex::spawn_server(&bin, &sock).unwrap_or_else(|e| {
+                tracing::warn!("Codex server not started: {e:#}");
+                None
+            });
+            tokio::spawn(codex::run(app.clone(), sock.clone()));
+            tracing::info!("Codex server on {} (start Codex with `kl codex` to use it from the phone)", sock.display());
+            child
+        }
+        None => None,
+    };
     let local: SocketAddr = ([127, 0, 0, 1], opts.port).into();
     let listener = tokio::net::TcpListener::bind(local)
         .await
@@ -90,6 +105,7 @@ pub async fn serve(app: Arc<App>, opts: ServeOptions) -> anyhow::Result<()> {
         local_srv.await?;
     }
     let _ = std::fs::remove_file(app_socket);
+    drop(_codex_server);
     Ok(())
 }
 
