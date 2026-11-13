@@ -4,7 +4,7 @@
   --accent: #1b1916; --accent-fg: #ffffff; --bar: #1b1916; --bar-fg: #f7f5f0;
   --ask: #96480a; --ask-bg: #fbedd2; --work: #4a463f; --work-bg: #e9e6de; --open: #1c6b3a; --open-bg: #e1f0e5;
   --user-bg: #e9e6de; --code-bg: #efece4; --danger: #b3261e; --ok: #1c6b3a; --ok-fg: #ffffff; --term-bg: #1b1916; --term-fg: #ebe6dc;
-  --radius: 12px; --tap: 44px;
+  --field-line: #8f887b; --radius: 12px; --tap: 44px;
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
@@ -12,8 +12,11 @@
     --bg: #151310; --card: #1f1c18; --fg: #efeae0; --muted: #a8a095; --line: #35312b;
     --accent: #efeae0; --accent-fg: #151310; --bar: #0c0b09; --bar-fg: #efeae0;
     --ask: #f3b25a; --ask-bg: #3a2a12; --work: #cfc8bb; --work-bg: #2b2722; --open: #7fcf9a; --open-bg: #173021;
-    --user-bg: #2b2722; --code-bg: #24211c; --danger: #ff8a80; --ok: #7fcf9a; --ok-fg: #10231a; --term-bg: #0c0b09;
+    --user-bg: #2b2722; --code-bg: #2e2a24; --danger: #ff8a80; --ok: #7fcf9a; --ok-fg: #10231a; --term-bg: #0c0b09;
+    --field-line: #7a7266;
   }
+  /* The dark bar is close to the page colour, so a hairline keeps the header's edge. */
+  .bar { border-bottom: 1px solid var(--line); }
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; background: var(--bg); color: var(--fg); }
@@ -34,7 +37,7 @@ main { max-width: 760px; margin: 0 auto; padding: 12px max(12px, env(safe-area-i
 label { display: block; font-weight: 600; margin: 12px 0 6px; }
 input[type=password], input[type=search], input[type=text], textarea {
   width: 100%; min-height: var(--tap); padding: 10px 12px; font: inherit; color: var(--fg);
-  background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
+  background: var(--bg); border: 1px solid var(--field-line); border-radius: 10px; /* 3:1 boundary (WCAG 1.4.11) */
 }
 .btn { display: inline-flex; align-items: center; justify-content: center; min-height: var(--tap); padding: 0 18px; border: 0; border-radius: 10px; background: var(--accent); color: var(--accent-fg); font: inherit; font-weight: 600; cursor: pointer; }
 .btn.secondary { background: transparent; color: var(--accent); border: 1px solid var(--line); }
