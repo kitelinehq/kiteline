@@ -35,7 +35,7 @@ later, notifications), so pick one:
 | Option | Command | Notes |
 |---|---|---|
 | Cloudflare quick tunnel | `kl serve --tunnel` | Needs `cloudflared`. Random URL each run. |
-| Tailscale | `tailscale serve --bg 4390` | Stable `https://<machine>.<tailnet>.ts.net`, only your devices. |
+| Tailscale | `kl serve --tailscale` | Fixed `https://<machine>.<tailnet>.ts.net`, only devices on your tailnet; the installed app and its sign-in survive restarts. Needs the Tailscale app signed in, with MagicDNS and HTTPS certificates on. See [docs/tailscale.md](docs/tailscale.md). |
 | LAN, self-signed | `kl serve --lan` | Port 4391; the phone warns about the certificate and cannot install the app. Quick checks only. |
 
 ## Commands
@@ -44,8 +44,8 @@ later, notifications), so pick one:
 |---|---|
 | `kl` / `kl sessions [--all] [--json]` | List running (and recent) agent sessions |
 | `kl setup`, `kl password` | Set / change the phone password |
-| `kl serve [--port N] [--lan] [--tunnel]` | Run the server in the foreground |
-| `kl pair [--url URL]` | One-time pairing QR code / link (10 minutes) |
+| `kl serve [--port N] [--lan] [--tunnel \| --tailscale]` | Run the server in the foreground (`tailscale = true` in config.toml does the same for the background service) |
+| `kl pair [--url URL]` | One-time pairing QR code / link (10 minutes); uses the Tailscale address when Tailscale Serve points at Kiteline, else the quick tunnel |
 | `kl devices`, `kl devices approve ID`, `kl devices revoke ID` | Manage phones |
 | `kl install [--dry-run]`, `kl uninstall` | Background service |
 | `kl status`, `kl doctor` | Is it running; what's wrong |

@@ -123,4 +123,52 @@ mod tests {
         assert_eq!(client_ip(&lo, &h), "8.8.8.8");
         assert_eq!(client_ip(&lan, &h), "192.168.1.9", "proxy headers from non-loopback are ignored");
     }
+
+    /// What `tailscale serve` sends to 127.0.0.1 (ipn/ipnlocal/serve.go): Host kept, X-Forwarded-Host,
+    /// X-Forwarded-Proto: https, X-Forwarded-For with the tailnet IP, identity headers for tailnet users.
+    fn tailscale_headers() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "kiteline-mac.tail1234.ts.net".parse().unwrap());
+        h.insert("x-forwarded-host", "kiteline-mac.tail1234.ts.net".parse().unwrap());
+        h.insert("x-forwarded-proto", "https".parse().unwrap());
+        h.insert("x-forwarded-for", "100.101.102.103".parse().unwrap());
+        h.insert("tailscale-user-login", "person%40example.com".parse().unwrap());
+        h
+    }
+
+    #[test]
+    fn tailscale_serve_requests() {
+        let lo: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let h = tailscale_headers();
+        assert!(!is_direct_local(&lo, &h), "Tailscale traffic is never treated as typed on this machine");
+        assert!(is_https(Https(false), &lo, &h), "cookie gets Secure behind Tailscale's TLS");
+        assert_eq!(client_ip(&lo, &h), "100.101.102.103");
+        let mut tagged = h.clone();
+        tagged.remove("tailscale-user-login"); // tagged nodes get no identity headers; X-Forwarded-For still marks it
+        assert!(!is_direct_local(&lo, &tagged));
+    }
+
+    #[tokio::test]
+    async fn ts_net_origin_is_accepted_and_others_refused() {
+        use axum::body::Body;
+        use axum::routing::post;
+        use tower::ServiceExt;
+        let lo: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let app = axum::Router::new()
+            .route("/api/x", post(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(same_origin))
+            .layer(axum::extract::connect_info::MockConnectInfo(lo));
+        let call = |origin: &'static str| {
+            let mut req = axum::http::Request::post("/api/x").header(header::ORIGIN, origin).body(Body::empty()).unwrap();
+            *req.headers_mut() = {
+                let mut h = tailscale_headers();
+                h.insert(header::ORIGIN, origin.parse().unwrap());
+                h
+            };
+            app.clone().oneshot(req)
+        };
+        assert_eq!(call("https://kiteline-mac.tail1234.ts.net").await.unwrap().status(), StatusCode::OK);
+        assert_eq!(call("https://evil.example").await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(call("https://other-mac.tail1234.ts.net").await.unwrap().status(), StatusCode::FORBIDDEN);
+    }
 }

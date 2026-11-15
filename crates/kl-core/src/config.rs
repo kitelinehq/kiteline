@@ -28,6 +28,9 @@ pub struct Config {
     /// Run a shared `codex app-server` (when Codex is installed) so `kl codex` sessions get phone
     /// approvals and sending without typing.
     pub codex_server: bool,
+    /// Serve the phone app on this machine's Tailscale name (`https://<machine>.<tailnet>.ts.net`) through
+    /// `tailscale serve`, as `kl serve --tailscale` does. Lets the background service use it too.
+    pub tailscale: bool,
 }
 
 impl Default for Config {
@@ -41,6 +44,7 @@ impl Default for Config {
             approval_wait_secs: 570,
             pair_without_password: true,
             codex_server: true,
+            tailscale: false,
         }
     }
 }

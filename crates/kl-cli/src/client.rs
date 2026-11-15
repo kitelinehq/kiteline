@@ -16,6 +16,9 @@ pub struct Runtime {
     pub started_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel_url: Option<String>,
+    /// Fixed `https://<machine>.<tailnet>.ts.net` address, when `kl serve --tailscale` set it up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_url: Option<String>,
 }
 
 impl Runtime {

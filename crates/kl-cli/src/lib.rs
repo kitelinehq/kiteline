@@ -5,6 +5,7 @@ mod doctor;
 pub mod hooks;
 mod qr;
 pub mod service;
+mod tailscale;
 mod tunnel;
 
 use std::io::{IsTerminal, Read};
@@ -39,10 +40,18 @@ enum Cmd {
         /// Open a Cloudflare quick tunnel (needs `cloudflared`) and print a pairing QR code.
         #[arg(long)]
         tunnel: bool,
+        /// Serve on this machine's fixed Tailscale address (https://<machine>.<tailnet>.ts.net) via
+        /// `tailscale serve`, and print a pairing QR code. Needs Tailscale signed in, MagicDNS and HTTPS on.
+        #[arg(long, conflicts_with = "tunnel")]
+        tailscale: bool,
+        /// Use Tailscale even though the machine name looks personal (it becomes public in certificate logs).
+        #[arg(long, requires = "tailscale")]
+        tailscale_name_ok: bool,
     },
     /// Pair a phone: print a one-time QR code / link (valid 10 minutes).
     Pair {
-        /// Base URL the phone will open (default: the running tunnel, else http://localhost:<port>).
+        /// Base URL the phone will open (default: the Tailscale address if Tailscale Serve points at Kiteline,
+        /// else the running quick tunnel, else http://localhost:<port>).
         #[arg(long)]
         url: Option<String>,
     },
@@ -175,7 +184,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             println!("Password changed. Signed-in devices stay signed in; revoke them with `kl devices revoke <id>`.");
             Ok(())
         }
-        Cmd::Serve { port, lan, tunnel } => serve(port, lan, tunnel),
+        Cmd::Serve { port, lan, tunnel, tailscale, tailscale_name_ok } => serve(port, lan, tunnel, tailscale, tailscale_name_ok),
         Cmd::Pair { url } => pair(url),
         Cmd::Devices { action } => devices(action.unwrap_or(DeviceCmd::List)),
         Cmd::Sessions { all, json } => {
@@ -245,7 +254,7 @@ fn setup(password_stdin: bool) -> anyhow::Result<()> {
         println!("Password saved.");
     }
     println!(
-        "\nNext:\n  1. kl serve --tunnel     run the server and show a QR code for your phone\n  2. scan the QR code on your phone and sign in\n  3. kl install            keep it running in the background (optional)\n\nData folder: {}\nPort: {} (127.0.0.1)",
+        "\nNext:\n  1. kl serve --tunnel     run the server and show a QR code for your phone\n     (or kl serve --tailscale: a fixed address on your tailnet, see `kl doctor`)\n  2. scan the QR code on your phone and sign in\n  3. kl install            keep it running in the background (optional)\n\nData folder: {}\nPort: {} (127.0.0.1)",
         paths.data.display(),
         config.port
     );
@@ -258,13 +267,15 @@ fn init_logging() {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).with_target(false).try_init();
 }
 
-fn serve(port: Option<u16>, lan: bool, tunnel: bool) -> anyhow::Result<()> {
+fn serve(port: Option<u16>, lan: bool, tunnel: bool, tailscale: bool, tailscale_name_ok: bool) -> anyhow::Result<()> {
     init_logging();
     let (paths, mut config) = load()?;
     if let Some(p) = port {
         config.port = p;
     }
     config.lan |= lan;
+    let tailscale_flag = tailscale;
+    let tailscale = (tailscale || config.tailscale) && !tunnel;
     let files = AuthFiles::new(&paths);
     if !files.password_set()? {
         tracing::warn!("no password yet: phones cannot sign in until you run `kl setup`");
@@ -272,8 +283,35 @@ fn serve(port: Option<u16>, lan: bool, tunnel: bool) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
         let app = kl_server::App::new(paths.clone(), config.clone());
-        let runtime = client::Runtime { port: config.port, pid: std::process::id(), started_at: chrono::Utc::now(), tunnel_url: None };
+        let runtime = client::Runtime {
+            port: config.port,
+            pid: std::process::id(),
+            started_at: chrono::Utc::now(),
+            tunnel_url: None,
+            tailscale_url: None,
+        };
         runtime.write(&paths)?;
+        if tailscale {
+            // In the background, so the local listener starts at once even while Tailscale is still starting.
+            // A pairing code is printed only for a person watching (flag given or a terminal): a background
+            // service logs just the address; `kl pair` makes a code on demand.
+            let (paths, port, rt) = (paths.clone(), config.port, runtime.clone());
+            let show_code = tailscale_flag || std::io::stdout().is_terminal();
+            tokio::task::spawn_blocking(move || match tailscale_setup(port, tailscale_name_ok) {
+                Ok(url) => {
+                    let mut rt = client::Runtime::read(&paths).unwrap_or(rt);
+                    rt.tailscale_url = Some(url.clone());
+                    let _ = rt.write(&paths);
+                    tracing::info!("Tailscale: {url} (fixed address; the phone app keeps working after restarts)");
+                    if show_code {
+                        let _ = print_pairing(&AuthFiles::new(&paths), &url);
+                    } else {
+                        tracing::info!("pair a phone with `kl pair`");
+                    }
+                }
+                Err(e) => tracing::error!("tailscale: {e:#}"),
+            });
+        }
         let _tunnel = if tunnel {
             match tunnel::start(config.port).await {
                 Ok(t) => {
@@ -298,6 +336,41 @@ fn serve(port: Option<u16>, lan: bool, tunnel: bool) -> anyhow::Result<()> {
     })
 }
 
+/// Set up (or reuse) `tailscale serve` for Kiteline and return the fixed https URL.
+fn tailscale_setup(port: u16, name_ok: bool) -> anyhow::Result<String> {
+    let bin = tailscale::find().ok_or_else(|| {
+        anyhow::anyhow!("Tailscale is not installed. Install the app from https://tailscale.com/download (macOS: brew install --cask tailscale), sign in, then run this again. Or use `kl serve --tunnel`.")
+    })?;
+    // At boot tailscaled may still be starting: give it up to a minute.
+    let mut st = tailscale::status(&bin)?;
+    for _ in 0..30 {
+        if !matches!(st.backend.as_str(), "Starting" | "NoState") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        st = tailscale::status(&bin)?;
+    }
+    if let Some(why) = tailscale::not_ready(&st) {
+        anyhow::bail!(why);
+    }
+    let existing = tailscale::serve_state(&bin, &st, port)?;
+    let (user, real) = tailscale::current_user();
+    let hints = tailscale::personal_name_hints(&st.machine, &user, &real);
+    if !hints.is_empty() {
+        let msg = format!("the machine name \"{}\" {}. {}", st.machine, hints.join("; "), tailscale::CT_NOTE);
+        // First certificate not issued by us yet: stop before it is, unless told the name is fine.
+        if !matches!(existing, tailscale::Serve::Ours { .. }) && !name_ok {
+            anyhow::bail!(
+                "{msg}
+To keep it private, {}. Then run this again, or pass --tailscale-name-ok to use the name as it is.",
+                tailscale::rename_tip()
+            );
+        }
+        tracing::warn!("{msg}");
+    }
+    tailscale::ensure_serve(&bin, &st, port)
+}
+
 fn print_pairing(files: &AuthFiles, base: &str) -> anyhow::Result<()> {
     let code = files.new_pair_code()?;
     let link = format!("{}/#pair={}", base.trim_end_matches('/'), code);
@@ -311,12 +384,29 @@ fn pair(url: Option<String>) -> anyhow::Result<()> {
     let (paths, config) = load()?;
     let files = AuthFiles::new(&paths);
     anyhow::ensure!(files.password_set()?, "set a password first: kl setup");
+    let rt = client::Runtime::read(&paths);
+    let port = rt.as_ref().map(|r| r.port).unwrap_or(config.port);
+    // The Tailscale address is re-checked live (it may have been turned off since `kl serve` started).
     let base = url
-        .or_else(|| client::Runtime::read(&paths).and_then(|r| r.tunnel_url))
-        .unwrap_or_else(|| format!("http://localhost:{}", config.port));
+        .or_else(|| tailscale_active_url(port))
+        .or_else(|| rt.as_ref().and_then(|r| r.tunnel_url.clone()))
+        .unwrap_or_else(|| format!("http://localhost:{port}"));
     print_pairing(&files, &base)?;
     println!("Opening the link signs the phone in once, no password needed (set pair_without_password = false in config.toml to also ask for it).");
     Ok(())
+}
+
+/// The ts.net URL when Tailscale Serve already proxies to Kiteline's port (set up earlier or by hand).
+fn tailscale_active_url(port: u16) -> Option<String> {
+    let bin = tailscale::find()?;
+    let st = tailscale::status(&bin).ok()?;
+    if tailscale::not_ready(&st).is_some() {
+        return None; // logged out, off or no HTTPS: the ts.net address would not open
+    }
+    match tailscale::serve_state(&bin, &st, port).ok()? {
+        tailscale::Serve::Ours { url, funnel: false } => Some(url),
+        _ => None,
+    }
 }
 
 fn devices(action: DeviceCmd) -> anyhow::Result<()> {
@@ -402,6 +492,9 @@ fn status() -> anyhow::Result<()> {
     match client::health(port) {
         Ok(v) => {
             println!("Kiteline {v} is running on http://127.0.0.1:{port}");
+            if let Some(url) = rt.as_ref().and_then(|r| r.tailscale_url.clone()) {
+                println!("Tailscale: {url}");
+            }
             if let Some(url) = rt.and_then(|r| r.tunnel_url) {
                 println!("Tunnel: {url}");
             }

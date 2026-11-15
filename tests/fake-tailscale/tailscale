@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Fake `tailscale` CLI for tests: no account, no network, no daemon. Answers the subcommands Kiteline uses
+# (version, status --json, serve status --json, serve --bg --https=443 <target>) from a scenario.
+#   FAKE_TS_DIR       state dir (serve.json lives here; every call is appended to calls.log)
+#   FAKE_TS_SCENARIO  ok | logged_out | stopped | https_off | magicdns_off | needs_approval | daemon_down |
+#                     serve_other | enable_link | enable_wait | starting (first 2 status calls say Starting)
+#                     (a pre-existing serve config, e.g. with Funnel on, can be written to $FAKE_TS_DIR/serve.json)
+#   FAKE_TS_MACHINE   machine name (default kiteline-mac); tailnet is tail1234.ts.net
+set -u
+D="${FAKE_TS_DIR:?set FAKE_TS_DIR}"; S="${FAKE_TS_SCENARIO:-ok}"; M="${FAKE_TS_MACHINE:-kiteline-mac}"
+TN=tail1234.ts.net; NAME="$M.$TN"
+mkdir -p "$D"; echo "$*" >> "$D/calls.log"
+
+status_json() {
+  local backend=Running dns="$NAME." magic=true certs="[\"$NAME\"]"
+  case "$S" in
+    logged_out) backend=NeedsLogin dns="" certs=null ;;
+    stopped) backend=Stopped ;;
+    needs_approval) backend=NeedsMachineAuth ;;
+    https_off) certs=null ;;
+    starting) n=$(cat "$D/starts" 2>/dev/null || echo 0); echo $((n + 1)) > "$D/starts"; [ "$n" -lt 2 ] && backend=Starting ;;
+    magicdns_off) magic=false certs=null ;;
+  esac
+  cat <<EOF
+{"Version":"1.90.0-fake","BackendState":"$backend","Self":{"DNSName":"$dns","HostName":"$M","TailscaleIPs":["100.101.102.103"]},
+ "MagicDNSSuffix":"$TN","CurrentTailnet":{"Name":"fake@example.com","MagicDNSSuffix":"$TN","MagicDNSEnabled":$magic},"CertDomains":$certs}
+EOF
+}
+
+[ -f "$D/serve.json" ] || case "$S" in
+  serve_other) printf '{"TCP":{"443":{"HTTPS":true}},"Web":{"%s:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}}}' "$NAME" > "$D/serve.json" ;;
+  *) echo '{}' > "$D/serve.json" ;;
+esac
+
+case "$1" in
+  version) echo "1.90.0-fake"; echo "  tailscale commit: fake" ;;
+  status)
+    [ "$S" = daemon_down ] && { echo "failed to connect to local tailscaled; it doesn't appear to be running" >&2; exit 1; }
+    status_json; [ "$S" = logged_out ] && exit 1; exit 0 ;;
+  serve)
+    shift
+    if [ "${1:-}" = status ]; then cat "$D/serve.json"; exit 0; fi
+    target="${*: -1}"
+    case "$S" in
+      enable_link) printf 'Serve is not enabled on your tailnet.\nTo enable, visit:\n\n         https://login.tailscale.com/f/serve?node=fake123\n'; exit 0 ;;
+      enable_wait) printf 'Serve is not enabled on your tailnet.\nTo enable, visit:\n\n         https://login.tailscale.com/f/serve?node=fake123\n'; exec sleep 60 ;;
+    esac
+    printf '{"TCP":{"443":{"HTTPS":true}},"Web":{"%s:443":{"Handlers":{"/":{"Proxy":"%s"}}}}' "$NAME" "$target" > "$D/serve.json"
+    echo '}' >> "$D/serve.json"
+    printf 'Available within your tailnet:\n\nhttps://%s/\n|-- proxy %s\n\nServe started and running in the background.\n' "$NAME" "$target" ;;
+  *) echo "fake tailscale: unsupported: $*" >&2; exit 2 ;;
+esac

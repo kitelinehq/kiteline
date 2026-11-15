@@ -51,3 +51,5 @@ jobs:
         run: tests/e2e/takeover.sh
       - name: Send into tmux with no locale (D21)
         run: tests/e2e/tmux-no-locale.sh
+      - name: Tailscale connection (fake tailscale CLI)
+        run: tests/e2e/tailscale.sh
