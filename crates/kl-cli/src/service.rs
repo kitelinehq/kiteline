@@ -37,13 +37,38 @@ fn service_path_env(home: &Path) -> String {
     dirs.join(":")
 }
 
+/// A UTF-8 character locale for the service. launchd and systemd start services with almost no
+/// environment; without a UTF-8 LC_CTYPE, tmux rewrites non-ASCII and control characters in its output
+/// (D21). Keep the installing user's UTF-8 setting if there is one, else a locale every system has:
+/// en_US.UTF-8 on macOS, C.UTF-8 on Linux (glibc 2.35+, musl, Debian/Ubuntu/Fedora). Only LC_CTYPE is set,
+/// so messages, dates and sorting stay as the system default.
+fn service_ctype() -> String {
+    for k in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Ok(v) = std::env::var(k) {
+            let l = v.to_ascii_lowercase();
+            if l.contains("utf-8") || l.contains("utf8") {
+                return v;
+            }
+        }
+    }
+    if cfg!(target_os = "macos") {
+        "en_US.UTF-8".into()
+    } else {
+        "C.UTF-8".into()
+    }
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 pub fn launchd_plist(bin: &Path, paths: &Paths) -> String {
     let log = paths.logs().join("kiteline.log");
-    let mut env = format!("<key>PATH</key><string>{}</string>", xml_escape(&service_path_env(&paths.home)));
+    let mut env = format!(
+        "<key>PATH</key><string>{}</string><key>LC_CTYPE</key><string>{}</string>",
+        xml_escape(&service_path_env(&paths.home)),
+        xml_escape(&service_ctype())
+    );
     if std::env::var_os("KITELINE_HOME").is_some() {
         env.push_str(&format!("<key>KITELINE_HOME</key><string>{}</string>", xml_escape(&paths.data.display().to_string())));
     }
@@ -70,7 +95,7 @@ pub fn launchd_plist(bin: &Path, paths: &Paths) -> String {
 }
 
 pub fn systemd_unit(bin: &Path, paths: &Paths) -> String {
-    let mut env = format!("Environment=\"PATH={}\"\n", service_path_env(&paths.home));
+    let mut env = format!("Environment=\"PATH={}\"\nEnvironment=\"LC_CTYPE={}\"\n", service_path_env(&paths.home), service_ctype());
     if std::env::var_os("KITELINE_HOME").is_some() {
         env.push_str(&format!("Environment=\"KITELINE_HOME={}\"\n", paths.data.display()));
     }
@@ -231,10 +256,15 @@ mod tests {
         assert!(plist.contains("<string>/Users/u/Library/Application Support/Kiteline/bin/kiteline</string><string>serve</string>"));
         assert!(plist.contains(LABEL));
         assert!(plist.contains("<key>PATH</key>"));
+        // D21: a UTF-8 character locale, or tmux rewrites its output.
+        let ctype = service_ctype();
+        assert!(ctype.to_ascii_lowercase().contains("utf"), "{ctype}");
+        assert!(plist.contains(&format!("<key>LC_CTYPE</key><string>{ctype}</string>")));
         let unit = systemd_unit(&bin, &p);
         assert!(unit.contains("ExecStart=\"/Users/u/Library/Application Support/Kiteline/bin/kiteline\" serve"));
         assert!(unit.contains("Restart=on-failure"));
         assert!(unit.contains("WantedBy=default.target"));
+        assert!(unit.contains(&format!("Environment=\"LC_CTYPE={ctype}\"")));
     }
 
     #[test]

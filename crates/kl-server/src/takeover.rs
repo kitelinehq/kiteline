@@ -139,7 +139,8 @@ pub fn take_over(app: &App, s: &Session) -> Result<Value, Refused> {
     tracing::info!(session = %s.id, pid, "take over: old agent stopped, resuming in tmux {session_name}");
 
     let mut cmd = Command::new(tmux);
-    cmd.args(["new-session", "-d", "-s", &session_name, "-x", "160", "-y", "45", "-c"]).arg(&cwd);
+    // -u: treat this client as UTF-8 even when the service has no UTF-8 locale (D21).
+    cmd.args(["-u", "new-session", "-d", "-s", &session_name, "-x", "160", "-y", "45", "-c"]).arg(&cwd);
     cmd.arg("env").arg("-i").args(&env).arg(&program).args(&args);
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("CLAUDE_CODE_") {

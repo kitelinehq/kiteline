@@ -49,3 +49,5 @@ jobs:
         run: tests/e2e/fake-send.sh
       - name: Take over (move a session into tmux)
         run: tests/e2e/takeover.sh
+      - name: Send into tmux with no locale (D21)
+        run: tests/e2e/tmux-no-locale.sh
