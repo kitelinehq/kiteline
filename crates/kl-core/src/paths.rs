@@ -49,6 +49,14 @@ impl Paths {
     pub fn devices_file(&self) -> PathBuf {
         self.data.join("devices.json")
     }
+    /// This install's VAPID signing key (Web Push), 0600.
+    pub fn push_key_file(&self) -> PathBuf {
+        self.data.join("push-vapid.key")
+    }
+    /// Written by the server for `kl doctor`: per-device result of the last push (no endpoints).
+    pub fn push_status_file(&self) -> PathBuf {
+        self.data.join("push-status.json")
+    }
     pub fn tls_dir(&self) -> PathBuf {
         self.data.join("tls")
     }

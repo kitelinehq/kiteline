@@ -3,6 +3,9 @@
 import { JSDOM, ResourceLoader, VirtualConsole, CookieJar } from 'jsdom';
 import { spawn, execFileSync } from 'node:child_process';
 import net from 'node:net';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import vm from 'node:vm';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -51,7 +54,7 @@ async function until(fn, what, ms = 8000) {
 }
 
 async function step(name, fn) {
-  try { await fn(); passes++; console.log(`PASS  ${name}`); } catch (e) { failures++; console.log(`FAIL  ${name}\n      ${e.stack.split('\n').slice(0, 3).join('\n      ')}`); }
+  try { await fn(); passes++; console.log(`PASS  ${name}`); } catch (e) { failures++; console.log(`FAIL  ${name}\n      ${e.stack.split('\n').slice(0, process.env.KL_TEST_VERBOSE ? 20 : 3).join('\n      ')}`); }
 }
 
 const scriptErrors = [];
@@ -59,16 +62,60 @@ const windows = []; // closed before the server stops, so no page polls a dead s
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 let jar = new CookieJar();
 
+// A stand-in push service on 127.0.0.1 (the server may post only there: KL_PUSH_TEST_ENDPOINT). It answers
+// `pushMock.status` and counts what it got; the payload is encrypted, tests/e2e/push.sh decrypts it.
+const pushMock = { status: 201, got: 0 };
+const pushServer = http.createServer((req, res) => { req.resume(); req.on('end', () => { pushMock.got++; res.writeHead(pushMock.status).end(); }); });
+await new Promise(r => pushServer.listen(0, '127.0.0.1', r));
+const PUSH_ORIGIN = `http://127.0.0.1:${pushServer.address().port}`;
+const uaKey = crypto.createECDH('prime256v1'); uaKey.generateKeys();
+const P256DH = uaKey.getPublicKey().toString('base64url');
+const AUTH = crypto.randomBytes(16).toString('base64url');
+
+/** A browser with Web Push (Notification, PushManager, a service worker registration). `o` records what the app
+ *  did: o.asked (permission prompts), o.subscribed / o.unsubscribed (counts), o.key (applicationServerKey),
+ *  o.closed (notification tags closed), o.sw.message (the app's handler for service worker messages). */
+function pushBrowser(w, o) {
+  Object.assign(o, { asked: 0, subscribed: o.subscribed || 0, unsubscribed: 0, closed: [], sw: {} });
+  Object.defineProperty(w, 'isSecureContext', { configurable: true, value: true });
+  Object.defineProperty(w.crypto, 'subtle', { configurable: true, value: globalThis.crypto.subtle });
+  if (!w.TextEncoder) w.TextEncoder = TextEncoder;
+  w.PushManager = class {};
+  w.Notification = class {};
+  w.Notification.permission = o.permission || 'default';
+  w.Notification.requestPermission = async () => { o.asked++; w.Notification.permission = o.answer || 'granted'; return w.Notification.permission; };
+  const makeSub = (endpoint, key) => {
+    const sub = { endpoint, options: { applicationServerKey: key },
+      toJSON: () => ({ endpoint, expirationTime: null, keys: { p256dh: P256DH, auth: AUTH } }),
+      unsubscribe: async () => { o.unsubscribed++; if (o.current === sub) o.current = null; return true; } };
+    return sub;
+  };
+  if (o.existing) o.current = makeSub(o.existing.endpoint, o.existing.key);
+  const reg = {
+    active: {},
+    pushManager: {
+      getSubscription: async () => o.current || null,
+      subscribe: async opts => { o.subscribed++; o.key = Buffer.from(opts.applicationServerKey).toString('base64url'); o.current = makeSub(`${PUSH_ORIGIN}/push/ui-${crypto.randomUUID()}`, opts.applicationServerKey.buffer); return o.current; },
+    },
+    getNotifications: async ({ tag }) => [{ close: () => o.closed.push(tag) }],
+  };
+  Object.defineProperty(w.navigator, 'serviceWorker', { configurable: true, value: {
+    getRegistration: async () => (o.noWorker ? undefined : reg), ready: new Promise(() => {}), register: async () => reg,
+    addEventListener: (k, f) => { o.sw[k] = f; },
+  } });
+}
+
 /** Open the app in jsdom: fetch bound to the cookie jar with an optional stub (`w.__stub`), a manual
- *  EventSource (`w.__es.emit`), a settable guard clock (`w.__clock` drives performance.now) and, with
- *  `reduce`, a phone that asks for reduced motion. */
-async function open(url, { reduce = false, stub = null } = {}) {
+ *  EventSource (`w.__es.emit`), a settable guard clock (`w.__clock` drives performance.now), with
+ *  `reduce` a phone that asks for reduced motion, with `push` a browser that has Web Push (see pushBrowser)
+ *  and with `ua` another user agent. */
+async function open(url, { reduce = false, stub = null, push = null, ua = null } = {}) {
   const virtualConsole = new VirtualConsole();
   virtualConsole.on('jsdomError', e => scriptErrors.push(e.message));
   virtualConsole.on('error', e => scriptErrors.push(String(e)));
   const myJar = jar;
   const dom = await JSDOM.fromURL(url, {
-    runScripts: 'dangerously', resources: new ResourceLoader(), pretendToBeVisual: true, virtualConsole, cookieJar: myJar,
+    runScripts: 'dangerously', resources: new ResourceLoader(ua ? { userAgent: ua } : {}), pretendToBeVisual: true, virtualConsole, cookieJar: myJar,
     beforeParse(w) {
       const real = async (u, opts = {}) => {
         const headers = { ...(opts.headers || {}), cookie: myJar.getCookieStringSync(u) };
@@ -87,6 +134,7 @@ async function open(url, { reduce = false, stub = null } = {}) {
       w.EventSource.CLOSED = 2;
       w.matchMedia = q => ({ matches: reduce && /prefers-reduced-motion: reduce/.test(q), addEventListener() {} });
       w.scrollTo = () => {};
+      if (push) pushBrowser(w, push);
       const realNow = w.performance.now.bind(w.performance);
       w.__clock = null;
       Object.defineProperty(w.performance, 'now', { configurable: true, value: () => (w.__clock == null ? realNow() : w.__clock) });
@@ -99,7 +147,7 @@ async function open(url, { reduce = false, stub = null } = {}) {
 fixture();
 execFileSync(KL, ['setup', '--password-stdin'], { env, input: 'correct horse\n' });
 fs.writeFileSync(path.join(root, 'data', 'config.toml'), 'codex_server = false\nscan_interval_secs = 1\n');
-const server = spawn(KL, ['serve', '--port', String(PORT)], { env, stdio: ['ignore', 'inherit', 'inherit'] });
+const server = spawn(KL, ['serve', '--port', String(PORT)], { env: { ...env, KL_PUSH_TEST_ENDPOINT: PUSH_ORIGIN }, stdio: ['ignore', 'inherit', 'inherit'] });
 // Stands in for a live Claude process (Claude's own ~/.claude/sessions/<pid>.json names it). Detached: no terminal.
 const agent = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { detached: true, stdio: 'ignore' });
 const liveRecord = path.join(root, 'home/.claude/sessions', `${agent.pid}.json`);
@@ -130,13 +178,13 @@ try {
   }
   async function back(to) { $('#back').click(); await until(() => view() === to, `back to ${to}`); }
   /** A permission request from the agent, as Claude Code's hook sends it. Destroying the socket withdraws it. */
-  async function ask(command) {
+  async function ask(command, session = 'abc') {
     const n = (await serverApprovals()).approvals.length;
     const sock = net.createConnection(path.join(root, 'data', 'kl.sock'));
     const hook = { reply: '', sock };
     sock.on('data', d => { hook.reply += d; });
     await new Promise(r => sock.on('connect', r));
-    sock.write(JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: 'abc', cwd: '/work/app', permission_mode: 'default',
+    sock.write(JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: session, cwd: '/work/app', permission_mode: 'default',
       tool_name: 'Bash', tool_input: { command }, transcript_path: '/secret/x.jsonl' }) + '\n');
     await emitApprovals(n + 1);
     return hook;
@@ -518,13 +566,16 @@ try {
     await emitSessions(ss => ss.find(s => s.id === 'claude:abc').liveState === 'history', 'session no longer live');
   });
 
-  await step('settings: devices, Coming soon (no toggle), offline errors in place; sign out → sign in → Open sessions lands on the list', async () => {
+  await step('settings: devices, notifications not available in this browser (no dead control), offline errors in place; sign out → sign in → Open sessions lands on the list', async () => {
     $('#menu').click();
     await until(() => /this phone/.test($('.set')?.textContent || ''), 'devices');
     assert.deepEqual(texts('h1'), ['Settings']);
     assert.match($('.set li').textContent, /Approved, seen now · /);
-    assert.equal($('.pill.soon').textContent, 'Coming soon');
-    assert.equal($$('input[type=checkbox], [role=switch]').length, 0, 'no push toggle');
+    await until(() => /can't show notifications/.test($('.notif')?.textContent || ''), 'push state');
+    assert.equal($('.notif').textContent, "Push notificationsThis browser can't show notifications from Kiteline.");
+    assert.equal($('.notif button'), null, 'no control where push cannot work');
+    assert.doesNotMatch($('main').textContent, /Coming soon/);
+    assert.equal($$('input[type=checkbox], [role=switch]').length, 0, 'no switches');
     assert.equal($('.desk').textContent, '$ kl devices revoke <id>');
     assert.deepEqual(texts('.head').map(t => t.replace(/\d+$/, '')), ['Devices', 'Notifications', 'Home screen', 'About']);
     assert.doesNotMatch($('main').textContent, /\[object|null|undefined/);
@@ -604,7 +655,7 @@ try {
     w.history.back();
     await until(() => view() === 'list', 'popstate back to the list');
     w.history.forward();
-    await until(() => view() === 'settings', 'popstate forward to settings');
+    await until(() => view() === 'settings' && $('.notif'), 'popstate forward to settings'); // loaded, so closing the window leaves nothing in flight
     dom.window.close();
     use(await open(`${BASE}/?s=${ABC}&screen`));
     await until(() => view() === 'screen', 'screen');
@@ -619,6 +670,252 @@ try {
     use(main);
   });
 
+  const pushState = async () => (await (await w.fetch('/api/push')).json());
+  const pushText = () => $('.notif')?.textContent || '';
+  const button = label => $$('.notif button').find(b => b.textContent === label);
+
+  await step('notifications: Off → Turn on asks for permission from the tap, subscribes with the server key, PUTs; privacy line', async () => {
+    const main = dom;
+    const o = {};
+    use(await open(`${BASE}/?settings`, { push: o }));
+    await until(() => button('Turn on'), 'Off state');
+    assert.match(pushText(), /Get a notification when an agent needs you or finishes, even with the app closed\./);
+    assert.equal($('.notif .set-note.above').textContent, 'Opened on this computer: notifications reach this browser only.', 'what this address means for notifications');
+    assert.equal($('.notif .set-note:not(.above)').textContent, "Notifications travel through your browser's push service (Google, Apple or Mozilla), encrypted: it can see when one arrives, not what it says. They show the agent and the session title, which is the start of your first message.");
+    assert.equal(o.asked, 0, 'no permission prompt until the tap');
+    button('Turn on').click();
+    await until(() => /On for this phone\./.test(pushText()), 'On state');
+    assert.equal(o.asked, 1);
+    const st = await pushState();
+    assert.equal(o.key, st.publicKey, 'subscribed with the server key');
+    assert.equal(st.subscribed, true);
+    assert.equal(st.endpointHash, crypto.createHash('sha256').update(o.current.endpoint).digest('hex').slice(0, 16));
+    step.push = { o, main };
+  });
+
+  await step('notifications: test button → server → push service; Show/Hide the command; finished on/off; all PUT to the server', async () => {
+    const { o } = step.push;
+    const before = pushMock.got;
+    button('Send test notification').click();
+    await until(() => $('.notif .set-msg')?.textContent, 'test result');
+    assert.equal($('.notif .set-msg').textContent, 'Sent to the push service. It should arrive in a few seconds.');
+    assert.equal(pushMock.got, before + 1, 'the push service got it');
+    assert.match(pushText(), /Hidden: only the agent and the session title\./);
+    button('Show').click();
+    await until(() => /Shown: the tool and the command too, also on the lock screen\./.test(pushText()), 'shown');
+    assert.equal((await pushState()).showDetails, true);
+    assert.ok(button('Hide'));
+    assert.match(pushText(), /When an agent finishesOn/);
+    $$('.notif button.btn.line').find(b => b.textContent === 'Turn off').click();
+    await until(() => /When an agent finishesOff/.test(pushText()), 'finished off');
+    assert.equal((await pushState()).finished, false);
+    assert.equal($$('[role=switch], input[type=checkbox]').length, 0, 'buttons, not switches');
+    // A failing push service: the reason shows in place, and "On" says the last one failed.
+    pushMock.status = 400;
+    await sleep(5100); // one test per 5 s
+    button('Send test notification').click();
+    await until(() => $('.notif .err')?.textContent, 'test error');
+    assert.equal($('.notif .err').getAttribute('role'), 'alert');
+    assert.match($('.notif .err').textContent, /^Not sent: the push service refused the message\.$/);
+    pushMock.status = 201;
+    $('#back').click(); await until(() => view() === 'list', 'list');
+    $('#menu').click();
+    await until(() => /Last notification failed: the push service refused the message\./.test(pushText()), 'last failure shown');
+    assert.equal(o.unsubscribed, 0);
+  });
+
+  await step('notifications: Turn off unsubscribes in the browser and DELETEs; a tapped notification routes; opening a session closes its notifications', async () => {
+    const { o } = step.push;
+    $$('.notif button').find(b => b.textContent === 'Turn off notifications').click();
+    await until(() => /even with the app closed/.test(pushText()), 'Off again');
+    assert.equal(o.unsubscribed, 1);
+    assert.equal((await pushState()).subscribed, false);
+    o.sw.message({ data: { type: 'open', sessionId: 'claude:abc' } });
+    await until(() => view() === 'detail' && w.location.search === `?s=${ABC}`, 'routed to the session');
+    await until(() => o.closed.includes('s:claude:abc'), 'its notifications closed');
+    await until(() => $$('.log .msg').length, 'conversation loaded'); // nothing in flight when the window closes
+    dom.window.close();
+  });
+
+  await step('notifications: blocked, dismissed prompt, iPhone outside the Home Screen app, no service worker, server error with retry', async () => {
+    let o = { answer: 'denied' };
+    use(await open(`${BASE}/?settings`, { push: o }));
+    await until(() => button('Turn on'), 'Off');
+    button('Turn on').click();
+    await until(() => /blocked/.test(pushText()), 'Blocked');
+    assert.equal($('.notif').textContent, "Push notificationsNotifications are blocked for this site. Allow them in the browser's site settings, then come back.");
+    dom.window.close();
+    o = { answer: 'default' };
+    use(await open(`${BASE}/?settings`, { push: o }));
+    await until(() => button('Turn on'), 'Off');
+    button('Turn on').click();
+    await until(() => o.asked === 1 && button('Turn on') && !button('Turn on').disabled, 'still Off');
+    assert.equal(o.subscribed, 0);
+    dom.window.close();
+    const iphone = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.7 Mobile/15E148 Safari/604.1';
+    use(await open(`${BASE}/?settings`, { ua: iphone }));
+    await until(() => /Home Screen app/.test(pushText()), 'iPhone state');
+    assert.equal($('.notif').textContent, 'Push notificationsOn iPhone, notifications work only in the Home Screen app. Share → Add to Home Screen, open Kiteline from there and sign in again, then turn them on here.');
+    assert.ok(!texts('.head').includes('Home screen'), 'no second Add to Home screen row');
+    dom.window.close();
+    use(await open(`${BASE}/?settings`, { push: { noWorker: true } }));
+    await until(() => /trusted HTTPS/.test(pushText()), 'no worker');
+    assert.equal($('.notif').textContent, 'Push notificationsNotifications need a trusted HTTPS address (Tailscale or a tunnel).');
+    dom.window.close();
+    let fail = true;
+    use(await open(`${BASE}/?settings`, { push: {}, stub: async u => (fail && new URL(u).pathname === '/api/push' ? json({ error: 'boom' }, 500) : null) }));
+    await until(() => button('Try again'), 'error state');
+    assert.match(pushText(), /Couldn't check notifications\. Try again\./);
+    fail = false;
+    button('Try again').click();
+    await until(() => button('Turn on'), 'recovered');
+    dom.window.close();
+  });
+
+  await step('notifications: self-heal on boot PUTs a subscription the server lost; a dropped one (410) is replaced by a new one, never put back', async () => {
+    const mw = step.push.main.window; // still open: server calls go through it while the test windows come and go
+    const pushState = async () => (await (await mw.fetch('/api/push')).json());
+    let o = {};
+    use(await open(`${BASE}/?settings`, { push: o }));
+    await until(() => button('Turn on'), 'Off');
+    button('Turn on').click();
+    await until(() => /On for this phone\./.test(pushText()), 'On');
+    const kept = { endpoint: o.current.endpoint, key: o.current.options.applicationServerKey };
+    dom.window.close();
+    // The server lost it (here: removed by hand), the browser still has it: boot puts it back.
+    await mw.fetch('/api/push/subscription', { method: 'DELETE' });
+    o = { permission: 'granted', existing: kept };
+    use(await open(`${BASE}/?settings`, { push: o }));
+    await until(async () => (await pushState()).subscribed, 'healed');
+    assert.equal(o.subscribed, 0, 'same subscription, no new one');
+    const firstHash = (await pushState()).endpointHash;
+    await until(() => button('Send test notification'), 'On');
+    // The push service says it is gone (410) on a test: the server drops it and refuses it again; the app asks the
+    // browser for a new subscription and shows On with why.
+    pushMock.status = 410;
+    await sleep(5100);
+    button('Send test notification').click();
+    await until(() => /dropped this subscription/.test(pushText()), 'gone explained');
+    pushMock.status = 201;
+    assert.match(pushText(), /On for this phone\./);
+    assert.equal(o.unsubscribed, 1, 'the dead one dropped in the browser');
+    assert.equal(o.subscribed, 1, 'a new one made');
+    const st = await pushState();
+    assert.equal(st.subscribed, true);
+    assert.notEqual(st.endpointHash, firstHash, 'never the dropped endpoint');
+    const put = await mw.fetch('/api/push/subscription', { method: 'PUT', body: JSON.stringify({ endpoint: kept.endpoint, keys: { p256dh: P256DH, auth: AUTH } }) });
+    assert.equal(put.status, 409, 'the dropped endpoint is refused');
+    dom.window.close();
+    use(step.push.main);
+  });
+
+  await step('a notification for a session the list does not show still puts its card in front: /?s=<id> shows the card, Allow works', async () => {
+    const main = dom;
+    w.__clock = null;
+    const hook = await ask('npm run e2e', 'ghost');
+    use(await open(`${BASE}/?s=claude%3Aghost`));
+    const card = await until(() => view() === 'detail' && $('.fill .card'), 'card in the conversation view', 8000);
+    await until(() => /This session is no longer listed\./.test($('.log').textContent), 'the note: not in the list'); // the card comes first
+    assert.equal(card.querySelector('.cap pre code').textContent, 'npm run e2e');
+    await sleep(500); // the 400 ms guard
+    card.querySelector('.allow').click();
+    await until(() => hook.reply.includes('allow'), 'hook got the answer');
+    await until(() => card.querySelector('.decided')?.textContent === 'Allowed ✓', 'answered');
+    hook.sock.destroy();
+    await until(() => !card.isConnected, 'card gone', 4000);
+    dom.window.close();
+    use(main);
+  });
+
+  await step('service worker: always shows a notification; payload → title, body, tag, renotify, url; tap focuses and posts, or opens /?s=<id>', async () => {
+    const shown = [], posted = [], opened = [], focused = [], listeners = {}, cache = new Map();
+    let windows = [];
+    const ctx = {
+      URL, Response, JSON, Date, Promise, Uint8Array, atob, encodeURIComponent,
+      location: new URL(BASE),
+      caches: { open: async () => ({ put: async (k, v) => { cache.set(k, await v.text()); } }), keys: async () => [] },
+      fetch: async () => { throw new Error('no network in this test'); },
+    };
+    ctx.self = {
+      location: ctx.location,
+      addEventListener: (k, f) => { listeners[k] = f; },
+      registration: { showNotification: async (title, options) => { shown.push({ title, options }); } },
+      clients: {
+        matchAll: async opts => { assert.equal(JSON.stringify(opts), JSON.stringify({ type: 'window', includeUncontrolled: true })); return windows; },
+        openWindow: async url => { opened.push(url); },
+      },
+    };
+    vm.createContext(ctx);
+    vm.runInContext(fs.readFileSync(path.resolve(import.meta.dirname, '../sw.js'), 'utf8'), ctx);
+    const push = async data => {
+      let wait;
+      listeners.push({ data: { json: () => (typeof data === 'string' ? JSON.parse(data) : data) }, waitUntil: p => { wait = p; } });
+      await wait;
+      return shown.at(-1);
+    };
+    const n = await push({ v: 1, kind: 'approval', sessionId: 'claude:abc', agent: 'Claude Code', title: 'Fix flaky checkout test', ts: 5 });
+    assert.equal(n.title, 'Claude Code needs you');
+    assert.equal(n.options.body, 'Fix flaky checkout test');
+    assert.equal(n.options.tag, 's:claude:abc');
+    assert.equal(n.options.renotify, true);
+    assert.equal(n.options.timestamp, 5);
+    assert.equal(n.options.icon, '/icon-192.png');
+    assert.equal(JSON.stringify(n.options.data), JSON.stringify({ url: '/?s=claude%3Aabc', sessionId: 'claude:abc' }));
+    const d = await push({ v: 1, kind: 'approval', sessionId: 'claude:abc', agent: 'Claude Code', title: 'Fix flaky checkout test', ts: 5, detail: 'Bash: npm test' });
+    assert.equal(d.options.body, 'Bash: npm test\nFix flaky checkout test');
+    assert.equal((await push({ v: 1, kind: 'asking', sessionId: 'codex:t', agent: 'Codex', title: 'a session', ts: 1 })).title, 'Codex is waiting for you');
+    assert.equal((await push({ v: 1, kind: 'finished', sessionId: 'claude:abc', agent: 'Claude Code', title: 'x', ts: 1 })).title, 'Claude Code finished');
+    const t = await push({ v: 1, kind: 'test', agent: 'Your agent', title: 'Sent from mac', ts: 1 });
+    assert.deepEqual([t.title, t.options.body, t.options.tag], ['Kiteline notifications work', 'Sent from mac', 'test']);
+    const g = await push('{not json');
+    assert.deepEqual([g.title, g.options.data.url], ['Kiteline', '/'], 'unreadable data still shows a notification');
+    assert.equal(shown.length, 6);
+    // No window: open one on the session.
+    assert.equal(await ctx.openTarget(n.options.data), 'opened');
+    assert.deepEqual(opened, ['/?s=claude%3Aabc']);
+    await ctx.openTarget({ url: 'https://evil.example/', sessionId: 'claude:abc' });
+    await ctx.openTarget({ url: '//evil.example/x' });
+    assert.deepEqual(opened, ['/?s=claude%3Aabc', '/?s=claude%3Aabc', '/'], 'only this app, whatever the data says');
+    opened.length = 0; opened.push('/?s=claude%3Aabc');
+    // A window: focus it, tell it where to go, and keep the target for a page that was frozen.
+    windows = [{ url: `${BASE}/`, focus: async () => { focused.push(1); }, postMessage: m => posted.push(m) }];
+    let closed = 0, wait;
+    listeners.notificationclick({ notification: { data: n.options.data, close: () => { closed++; } }, waitUntil: p => { wait = p; } });
+    assert.equal(await wait, 'focused');
+    assert.equal(closed, 1);
+    assert.equal(focused.length, 1);
+    assert.equal(JSON.stringify(posted), JSON.stringify([{ type: 'open', sessionId: 'claude:abc' }]));
+    assert.equal(JSON.parse(cache.get('/__kl/open')).sessionId, 'claude:abc');
+    // Hostile or broken payloads still show a notification, never a wrong route.
+    for (const kind of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
+      assert.equal((await push({ v: 1, kind, sessionId: 'claude:abc', agent: 'Claude Code', title: 'x', ts: 1 })).title, 'Claude Code needs you', kind);
+    }
+    const long = await push({ v: 1, kind: 'approval', sessionId: 'x'.repeat(5000), agent: 'Claude Code', title: 'x', ts: 1 });
+    assert.deepEqual([long.options.tag, long.options.data.url], ['kl', '/'], 'an over-long id opens the list');
+    const emoji = await push({ v: 1, kind: 'approval', sessionId: 's', agent: 'Claude Code', title: '😀'.repeat(200), ts: 1 });
+    assert.equal(emoji.options.body, '😀'.repeat(120), 'cut on code points, no half emoji');
+    const thrower = await push({ v: 1, get kind() { throw new Error('boom'); } });
+    assert.equal(thrower.title, 'Kiteline', 'a payload that throws gets the generic notification');
+    // pushsubscriptionchange: only while this phone has notifications on.
+    const calls = [];
+    ctx.self.registration.pushManager = { subscribe: async () => { calls.push('subscribe'); return { toJSON: () => ({ endpoint: 'e' }) }; } };
+    let serverOn = false;
+    ctx.fetch = async (url, opts = {}) => {
+      calls.push(`${opts.method || 'GET'} ${url}`);
+      return { ok: true, json: async () => ({ subscribed: serverOn, publicKey: 'BAAA' }) };
+    };
+    const change = async ev => { let wait; listeners.pushsubscriptionchange({ ...ev, waitUntil: p => { wait = p; } }); await wait; };
+    await change({});
+    assert.deepEqual(calls, ['GET /api/push'], 'turned off: the browser does not turn it back on');
+    serverOn = true; calls.length = 0;
+    await change({ newSubscription: { toJSON: () => ({ endpoint: 'n' }) } });
+    assert.deepEqual(calls, ['GET /api/push', 'PUT /api/push/subscription']);
+    calls.length = 0;
+    await change({});
+    assert.deepEqual(calls, ['GET /api/push', 'subscribe', 'PUT /api/push/subscription']);
+    assert.match(fs.readFileSync(path.resolve(import.meta.dirname, '../sw.js'), 'utf8'), /const SHELL = 'kl-shell-v3';/);
+  });
+
   await step('no script errors in the app', async () => {
     assert.deepEqual(scriptErrors, []);
   });
@@ -626,6 +923,7 @@ try {
   for (const win of windows) win.close();
   server.kill('SIGTERM');
   agent.kill('SIGKILL');
+  pushServer.close();
   await sleep(300);
   fs.rmSync(root, { recursive: true, force: true });
 }

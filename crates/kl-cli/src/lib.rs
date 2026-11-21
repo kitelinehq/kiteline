@@ -131,10 +131,13 @@ enum DeviceCmd {
     List,
     /// Approve a pending device (id or unique prefix).
     Approve {
+        // Older ids can start with "-" (base64url).
+        #[arg(allow_hyphen_values = true)]
         id: String,
     },
     /// Remove a device; it must sign in again.
     Revoke {
+        #[arg(allow_hyphen_values = true)]
         id: String,
     },
 }
@@ -501,5 +504,21 @@ fn status() -> anyhow::Result<()> {
             Ok(())
         }
         Err(e) => Err(anyhow::anyhow!("not running on port {port} ({e}). Start it with `kl serve` or `kl install`.")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_ids_starting_with_a_hyphen_are_ids_not_options() {
+        for action in ["revoke", "approve"] {
+            let cli = Cli::try_parse_from(["kl", "devices", action, "-xY3k_9aB2cD"]).unwrap();
+            let Some(Cmd::Devices { action: Some(DeviceCmd::Revoke { id } | DeviceCmd::Approve { id }) }) = cli.cmd else {
+                panic!("{action}")
+            };
+            assert_eq!(id, "-xY3k_9aB2cD");
+        }
     }
 }

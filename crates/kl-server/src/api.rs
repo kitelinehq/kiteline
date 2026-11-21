@@ -156,7 +156,8 @@ pub async fn sign_out(
     let ip = client_ip(&peer, &headers);
     let mut auth = app.auth.lock().unwrap();
     if let Some(d) = cookie_value(&headers).and_then(|c| auth.device(&c, &ip)) {
-        auth.sign_out(&d.id);
+        auth.sign_out(&d.id); // the push subscription lives on the device record and goes with it
+        app.push.forget_device(&d.id);
     }
     ([(header::SET_COOKIE, set_cookie("", is_https(https, &peer, &headers), 0))], Json(json!({ "ok": true }))).into_response()
 }

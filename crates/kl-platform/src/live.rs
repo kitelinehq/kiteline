@@ -103,10 +103,12 @@ fn recent_state(s: &Session) -> LiveState {
     }
 }
 
-fn file_state(s: &Session) -> LiveState {
+/// State from the transcript file, and whether it is exact (Codex writes turn events; for the others it is a
+/// guess from how recently the file changed).
+fn file_state(s: &Session) -> (LiveState, bool) {
     match (s.harness, &s.file) {
-        (Harness::Codex, Some(f)) => kl_parsers::codex::work_state(f),
-        _ => recent_state(s),
+        (Harness::Codex, Some(f)) => (kl_parsers::codex::work_state(f), true),
+        _ => (recent_state(s), false),
     }
 }
 
@@ -146,9 +148,11 @@ pub fn apply_live_state(sessions: &mut [Session], probe: &LiveProbe) {
         s.tty.clear();
         s.pid = None;
         s.pid_start = None;
+        s.live_exact = false;
         if s.harness == Harness::Claude {
             if let Some(rec) = probe.claude.get(&s.native_id) {
                 s.live_state = claude_state(&rec.status);
+                s.live_exact = true;
                 s.pid = Some(rec.pid);
                 s.pid_start = probe.agent(rec.pid).map(|a| a.info.start);
                 s.tty = probe.agent(rec.pid).map(|a| a.info.tty.clone()).unwrap_or_default();
@@ -158,7 +162,7 @@ pub fn apply_live_state(sessions: &mut [Session], probe: &LiveProbe) {
         }
         if let Some(&pid) = s.file.as_ref().and_then(|f| probe.open.get(f)) {
             if probe.agent(pid).is_some_and(|a| a.harness == s.harness) {
-                s.live_state = file_state(s);
+                (s.live_state, s.live_exact) = file_state(s);
                 s.pid = Some(pid);
                 s.pid_start = probe.agent(pid).map(|a| a.info.start);
                 s.tty = probe.agent(pid).map(|a| a.info.tty.clone()).unwrap_or_default();
@@ -181,7 +185,7 @@ pub fn apply_live_state(sessions: &mut [Session], probe: &LiveProbe) {
                 && !(a.harness == Harness::Claude && probe.claude.values().any(|r| r.pid == a.info.pid))
         });
         if let Some(a) = candidate {
-            s.live_state = file_state(s);
+            (s.live_state, s.live_exact) = file_state(s);
             s.pid = Some(a.info.pid);
             s.pid_start = Some(a.info.start);
             s.tty = a.info.tty.clone();
@@ -224,8 +228,15 @@ mod tests {
         let mut s = vec![session(Harness::Claude, "c1", "/w", 5), session(Harness::Claude, "c2", "/w", 1)];
         apply_live_state(&mut s, &probe);
         assert_eq!(s[0].live_state, LiveState::Asking);
+        assert!(s[0].live_exact, "from Claude's own record");
         assert_eq!(s[0].tty, "ttys001");
         assert_eq!(s[1].live_state, LiveState::History, "pid already placed by its record is not guessed again");
+        // The same Claude without its record: placed by cwd, its state a guess from file activity.
+        let probe = LiveProbe { agents: vec![agent(11, Harness::Claude, "/w", 0, "ttys002")], ..Default::default() };
+        let mut s = vec![session(Harness::Claude, "c3", "/w", 5)];
+        apply_live_state(&mut s, &probe);
+        assert_eq!(s[0].live_state, LiveState::Working);
+        assert!(!s[0].live_exact, "a guess: no 'finished' notification for it");
     }
 
     #[test]

@@ -103,6 +103,68 @@ fn https_health(url: &str) -> Option<Result<String, String>> {
     })
 }
 
+/// Web Push: the signing key, which phones are subscribed, the last result per phone, and whether the phone's
+/// address lasts (a subscription belongs to the address it was made on).
+fn notifications(r: &mut Report, paths: &Paths) {
+    let key = paths.push_key_file();
+    match std::fs::read_to_string(&key) {
+        Ok(text) => match kl_server::webpush::Vapid::parse(&text) {
+            Ok(_) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    match std::fs::metadata(&key).map(|m| m.permissions().mode() & 0o777) {
+                        Ok(0o600) => r.pass("push signing key present (private)"),
+                        Ok(m) => {
+                            r.fail(&format!("push signing key is mode {m:o}, should be 600"), &format!("chmod 600 '{}'", key.display()))
+                        }
+                        Err(e) => r.fail(&format!("push signing key: {e}"), "check the data folder"),
+                    }
+                }
+            }
+            Err(e) => r.fail(
+                &format!("push signing key {} is damaged ({e}): notifications are off", key.display()),
+                "move the file away and restart `kl serve` to make a new key; every phone must then turn notifications on again",
+            ),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => r.info("no push signing key yet (`kl serve` makes one)"),
+        Err(e) => r.fail(&format!("push signing key: {e}"), "check the data folder"),
+    }
+    let devices = AuthFiles::new(paths).devices().unwrap_or_default();
+    let subscribed: Vec<_> = devices.iter().filter(|d| d.push.is_some()).collect();
+    if subscribed.is_empty() {
+        r.info("no phone has notifications on (in the app: Settings → Notifications → Turn on)");
+    } else {
+        r.pass(&format!("{} phone(s) with notifications on", subscribed.len()));
+    }
+    let running = crate::client::Runtime::read(paths);
+    let status: serde_json::Value = kl_core::store::read_json(&paths.push_status_file()).unwrap_or_default();
+    if running.is_some() {
+        for d in &subscribed {
+            if let Some(why) = status.pointer(&format!("/devices/{}/lastError", d.id)).and_then(|v| v.as_str()) {
+                r.warn(
+                    &format!("the last notification to {} ({}) failed: {why}", d.name, d.id),
+                    "on that phone: Settings → Notifications → Send test notification",
+                );
+            }
+        }
+        if status["testEndpoint"] == true {
+            r.fail("the server runs with KL_PUSH_TEST_ENDPOINT (for tests only)", "restart `kl serve` without it");
+        }
+    }
+    if std::env::var_os(kl_server::push::TEST_ENDPOINT_ENV).is_some() {
+        r.warn(&format!("{} is set in this shell (for tests only)", kl_server::push::TEST_ENDPOINT_ENV), "unset it before `kl serve`");
+    }
+    if let Some(rt) = running.filter(|rt| rt.tailscale_url.is_none()) {
+        if let Some(url) = rt.tunnel_url {
+            r.warn(
+                &format!("the phone uses a quick tunnel ({url}): its address changes on every restart, and notifications stop with it"),
+                "kl serve --tailscale   (a fixed address; turn notifications on again once there)",
+            );
+        }
+    }
+}
+
 pub fn run(paths: &Paths, config: &Config) -> bool {
     let mut r = Report { ok: true };
     println!("Kiteline {} doctor\n", kl_core::VERSION);
@@ -162,6 +224,9 @@ pub fn run(paths: &Paths, config: &Config) -> bool {
     if !cf && !ts {
         r.warn("no tunnel tool found", "install Tailscale (fixed address) or cloudflared (brew install cloudflared)");
     }
+
+    println!("\nNotifications");
+    notifications(&mut r, paths);
 
     println!("\nAgents");
     let app = kl_server::App::new(paths.clone(), config.clone());

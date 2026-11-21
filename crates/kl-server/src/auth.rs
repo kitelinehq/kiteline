@@ -40,7 +40,7 @@ pub enum DeviceStatus {
     Approved,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Device {
     pub id: String,
@@ -52,6 +52,33 @@ pub struct Device {
     pub last_seen_at: DateTime<Utc>,
     #[serde(default)]
     pub last_ip: String,
+    /// This device's Web Push subscription. Lives on the device so sign-out and `kl devices revoke`
+    /// take it with them. Never sent to any client: the endpoint is a capability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<PushSub>,
+    /// Hashes of endpoints the push service declared dead (404/410, key mismatch), newest last. The app
+    /// may still hold such a subscription; it must not be accepted again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub push_gone: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushSub {
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
+    pub created_at: DateTime<Utc>,
+    /// Add "<tool>: <command>" to approval notifications (they can show on the lock screen).
+    #[serde(default)]
+    pub show_details: bool,
+    /// Also notify when an agent finishes a turn.
+    #[serde(default = "yes")]
+    pub finished: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -75,6 +102,16 @@ pub struct PairingFile {
 
 pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
+}
+
+/// A device id: never starts with `-` or `_`, so `kl devices revoke <id>` never reads it as an option.
+pub fn device_id() -> String {
+    loop {
+        let id = random_token(9);
+        if id.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+            return id;
+        }
+    }
 }
 
 pub fn random_token(bytes: usize) -> String {
@@ -104,11 +141,46 @@ pub struct AuthFiles {
     pub settings: PathBuf,
     pub devices: PathBuf,
     pub pairing: PathBuf,
+    /// Held (flock) by every read-modify-write of `devices`, CLI and server alike, so neither can write back
+    /// a copy that misses the other's change (a revoke must stick).
+    pub devices_lock: PathBuf,
+}
+
+/// An exclusive `flock` on the devices lock file; released on drop.
+pub struct DevicesLock(fs::File);
+
+impl DevicesLock {
+    pub fn take(path: &std::path::Path) -> anyhow::Result<Self> {
+        use std::os::unix::io::AsRawFd;
+        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+        kl_core::paths::set_mode(path, 0o600)?;
+        loop {
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(DevicesLock(f));
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                return Err(anyhow::anyhow!("locking {}: {e}", path.display()));
+            }
+        }
+    }
+}
+
+impl Drop for DevicesLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 impl AuthFiles {
     pub fn new(paths: &Paths) -> Self {
-        AuthFiles { settings: paths.settings_file(), devices: paths.devices_file(), pairing: paths.data.join("pairing.json") }
+        AuthFiles {
+            settings: paths.settings_file(),
+            devices: paths.devices_file(),
+            pairing: paths.data.join("pairing.json"),
+            devices_lock: paths.data.join("devices.lock"),
+        }
     }
 
     pub fn password_set(&self) -> anyhow::Result<bool> {
@@ -151,6 +223,7 @@ impl AuthFiles {
     }
 
     pub fn update_devices(&self, f: impl FnOnce(&mut Vec<Device>)) -> anyhow::Result<()> {
+        let _lock = DevicesLock::take(&self.devices_lock)?;
         let mut file: DevicesFile = store::read_json(&self.devices)?;
         f(&mut file.devices);
         store::write_json(&self.devices, &file)
@@ -185,16 +258,22 @@ impl AuthFiles {
     }
 }
 
-/// Server side: cached view of the auth files, reloaded when their mtime changes (CLI edits).
+/// Server side: cached view of the auth files, reloaded when they change on disk (CLI edits). Every change
+/// to the devices goes through `mutate`: under the devices lock, on a fresh read of the file.
 pub struct AuthState {
     pub files: AuthFiles,
-    settings: (Option<SystemTime>, Settings),
-    devices: (Option<SystemTime>, DevicesFile),
+    settings: (Option<Stamp>, Settings),
+    devices: (Option<Stamp>, DevicesFile),
     limiter: RateLimiter,
 }
 
-fn mtime(p: &std::path::Path) -> Option<SystemTime> {
-    fs::metadata(p).ok()?.modified().ok()
+/// What identifies one version of a file: an atomic rename gives a new inode even within one mtime tick.
+type Stamp = (SystemTime, u64, u64);
+
+fn stamp(p: &std::path::Path) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(p).ok()?;
+    Some((m.modified().ok()?, m.ino(), m.len()))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -219,21 +298,39 @@ impl AuthState {
     }
 
     fn refresh(&mut self) {
-        let m = mtime(&self.files.settings);
+        let m = stamp(&self.files.settings);
         if m != self.settings.0 || m.is_none() {
             self.settings = (m, store::read_json(&self.files.settings).unwrap_or_default());
         }
-        let m = mtime(&self.files.devices);
+        let m = stamp(&self.files.devices);
         if m != self.devices.0 || m.is_none() {
             self.devices = (m, store::read_json(&self.files.devices).unwrap_or_default());
         }
     }
 
-    fn save_devices(&mut self) {
-        if let Err(e) = store::write_json(&self.files.devices, &self.devices.1) {
-            tracing::error!("saving devices: {e}");
+    /// Change the devices: lock, re-read the file (whatever the cache says), apply, write if changed.
+    pub fn mutate<R>(&mut self, f: impl FnOnce(&mut Vec<Device>) -> R) -> R {
+        let lock = DevicesLock::take(&self.files.devices_lock);
+        if let Err(e) = &lock {
+            tracing::error!("devices lock: {e:#}");
         }
-        self.devices.0 = mtime(&self.files.devices);
+        let mut file = match store::read_json::<DevicesFile>(&self.files.devices) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::error!("reading devices: {e:#}");
+                self.devices.1.clone()
+            }
+        };
+        let before = file.devices.clone();
+        let r = f(&mut file.devices);
+        if file.devices != before {
+            if let Err(e) = store::write_json(&self.files.devices, &file) {
+                tracing::error!("saving devices: {e}");
+            }
+        }
+        self.devices = (stamp(&self.files.devices), file);
+        drop(lock);
+        r
     }
 
     pub fn password_set(&mut self) -> bool {
@@ -269,11 +366,10 @@ impl AuthState {
                 code.is_some_and(|c| self.files.take_pair_code(c).unwrap_or(false))
             }
         };
-        let id = random_token(9);
+        let id = device_id();
         let secret = random_token(32);
         let now = Utc::now();
-        self.refresh();
-        self.devices.1.devices.push(Device {
+        let device = Device {
             id: id.clone(),
             name: kl_parsers::text::truncate_chars(name.trim(), 60),
             key_hash: sha256_hex(secret.as_bytes()),
@@ -281,8 +377,10 @@ impl AuthState {
             created_at: now,
             last_seen_at: now,
             last_ip: ip.to_string(),
-        });
-        self.save_devices();
+            push: None,
+            push_gone: Vec::new(),
+        };
+        self.mutate(|ds| ds.push(device));
         let cookie = format!("{id}.{secret}");
         if approved {
             SignIn::Approved(cookie)
@@ -298,31 +396,44 @@ impl AuthState {
         let h = sha256_hex(secret.as_bytes());
         let now = Utc::now();
         let idx = self.devices.1.devices.iter().position(|d| d.id == id && ct_eq(&d.key_hash, &h))?;
-        let d = &mut self.devices.1.devices[idx];
+        let d = &self.devices.1.devices[idx];
         if now.signed_duration_since(d.last_seen_at) > chrono::Duration::days(SESSION_DAYS) {
             return None;
         }
         let stale = now.signed_duration_since(d.last_seen_at) > chrono::Duration::minutes(5) || d.last_ip != ip;
-        if stale {
+        if !stale {
+            return Some(d.clone());
+        }
+        // Written on a fresh read under the lock: a device revoked meanwhile stays revoked (and is refused).
+        let id = id.to_string();
+        self.mutate(|ds| {
+            let d = ds.iter_mut().find(|d| d.id == id)?;
             d.last_seen_at = now;
             d.last_ip = ip.to_string();
-        }
-        let out = d.clone();
-        if stale {
-            self.save_devices();
-        }
-        Some(out)
+            Some(d.clone())
+        })
     }
 
     pub fn sign_out(&mut self, id: &str) {
-        self.refresh();
-        self.devices.1.devices.retain(|d| d.id != id);
-        self.save_devices();
+        self.mutate(|ds| ds.retain(|d| d.id != id));
     }
 
     pub fn devices(&mut self) -> Vec<Device> {
         self.refresh();
         self.devices.1.devices.clone()
+    }
+
+    /// Change one device and save. False when there is no such device (revoked meanwhile).
+    pub fn update_device(&mut self, id: &str, f: impl FnOnce(&mut Device)) -> bool {
+        self.mutate(|ds| ds.iter_mut().find(|d| d.id == id).map(f).is_some())
+    }
+
+    /// A device that may still receive pushes: it exists, is approved and its sign-in has not expired.
+    pub fn push_target(&mut self, id: &str) -> Option<Device> {
+        self.refresh();
+        let d = self.devices.1.devices.iter().find(|d| d.id == id)?;
+        let fresh = Utc::now().signed_duration_since(d.last_seen_at) <= chrono::Duration::days(SESSION_DAYS);
+        (d.status == DeviceStatus::Approved && fresh).then(|| d.clone())
     }
 }
 
@@ -407,6 +518,15 @@ mod tests {
         assert!(matches!(st.sign_in("correct horse", Some(&code), "p1", "ip1"), SignIn::Approved(_)));
         assert!(matches!(st.sign_in("correct horse", Some(&code), "p2", "ip2"), SignIn::Pending(_)), "single use");
         assert!(!st.files.take_pair_code("made-up").unwrap());
+    }
+
+    #[test]
+    fn device_ids_never_look_like_an_option() {
+        for _ in 0..2000 {
+            let id = device_id();
+            assert!(id.starts_with(|c: char| c.is_ascii_alphanumeric()), "{id}");
+            assert_eq!(id.len(), 12);
+        }
     }
 
     #[test]

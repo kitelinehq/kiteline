@@ -53,3 +53,5 @@ jobs:
         run: tests/e2e/tmux-no-locale.sh
       - name: Tailscale connection (fake tailscale CLI)
         run: tests/e2e/tailscale.sh
+      - name: Web Push (local mock push service)
+        run: tests/e2e/push.sh

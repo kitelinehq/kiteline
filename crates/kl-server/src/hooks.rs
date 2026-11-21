@@ -107,6 +107,13 @@ pub struct Approval {
     /// Matches the later `PostToolUse` that proves the desk answered. Not sent to the phone.
     #[serde(skip)]
     pub input_key: String,
+    /// Identifies the agent's request across re-deliveries (Codex resends pending approvals with new ids after
+    /// a reconnect), so the phone is notified once. Empty: the approval id is the key. Not sent to the phone.
+    #[serde(skip)]
+    pub push_key: String,
+    /// Arrived while Codex was re-delivering requests from before Kiteline started: shown, not notified.
+    #[serde(skip)]
+    pub replay: bool,
 }
 
 impl Approval {
@@ -124,6 +131,8 @@ impl Approval {
             cwd: ev.cwd.clone(),
             mode: ev.permission_mode.clone().unwrap_or_default(),
             created_at: ev.at,
+            push_key: String::new(),
+            replay: false,
         }
     }
 }

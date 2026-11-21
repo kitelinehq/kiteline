@@ -39,6 +39,8 @@ pub struct App {
     pub deliveries: crate::send::Deliveries,
     /// Link to the shared Codex app-server.
     pub codex: crate::codex::Codex,
+    /// Web Push keys, presence and delivery results. Sending runs only in `serve` (`push::run`).
+    pub push: crate::push::Push,
 }
 
 pub fn version_of<T: serde::Serialize>(value: &T) -> String {
@@ -55,6 +57,7 @@ impl App {
         }
         Arc::new(App {
             auth: Mutex::new(AuthState::new(&paths)),
+            push: crate::push::Push::new(&paths, &config),
             discovery: Mutex::new(discovery),
             paths,
             config,

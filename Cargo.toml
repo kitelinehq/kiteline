@@ -48,6 +48,14 @@ clap = { version = "4", features = ["derive"] }
 tempfile = "3"
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# Web Push (RFC 8291 encryption, RFC 8292 VAPID) and its HTTPS client: RustCrypto + rustls with ring, no OpenSSL.
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh", "ecdsa", "sha256", "std"] }
+hkdf = "0.12"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "webpki-tokio", "http1", "tls12", "logging"] }
+http-body-util = "0.1"
 
 [profile.release]
 lto = "thin"

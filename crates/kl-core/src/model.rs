@@ -116,6 +116,10 @@ pub struct Session {
     /// Start time of `pid`: `(pid, pid_start)` is the process identity (pids get reused).
     #[serde(skip)]
     pub pid_start: Option<u64>,
+    /// `live_state` comes from the agent itself (Claude's session record, Codex's rollout events), not from
+    /// how recently the transcript was written. Not sent to the phone.
+    #[serde(skip)]
+    pub live_exact: bool,
 }
 
 impl Session {
@@ -136,6 +140,7 @@ impl Session {
             file: None,
             pid: None,
             pid_start: None,
+            live_exact: false,
         }
     }
 }

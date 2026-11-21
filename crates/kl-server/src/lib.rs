@@ -7,17 +7,19 @@ pub mod api;
 pub mod auth;
 pub mod codex;
 pub mod hooks;
+pub mod push;
 pub mod security;
 pub mod send;
 pub mod state;
 pub mod takeover;
 pub mod tls;
 pub mod web;
+pub mod webpush;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{middleware, Extension, Router};
 use tower_http::compression::CompressionLayer;
 
@@ -39,7 +41,12 @@ pub fn router(app: Arc<App>, https: bool) -> Router {
         .route("/api/devices", get(api::devices))
         .route("/api/approvals", get(api::approvals))
         .route("/api/approvals/{id}", post(api::decide))
-        .route("/api/events", get(api::events));
+        .route("/api/events", get(api::events))
+        .route("/api/push", get(push::status))
+        .route("/api/push/subscription", put(push::subscribe).delete(push::unsubscribe))
+        .route("/api/push/settings", put(push::settings))
+        .route("/api/push/test", post(push::test))
+        .route("/api/presence", post(push::presence));
     Router::new()
         .merge(api)
         .route("/", get(web::index))
@@ -63,6 +70,7 @@ pub async fn serve(app: Arc<App>, opts: ServeOptions) -> anyhow::Result<()> {
     let hook_socket = hooks::bind(&app.paths.socket())?;
     tokio::spawn(hooks::serve(app.clone(), hook_socket));
     tokio::spawn(state::scanner(app.clone()));
+    tokio::spawn(push::run(app.clone()));
     let codex_bin = if app.config.codex_server { kl_platform::term::find_program("codex") } else { None };
     let _codex_server = match codex_bin {
         Some(bin) => {

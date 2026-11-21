@@ -31,6 +31,9 @@ pub struct Config {
     /// Serve the phone app on this machine's Tailscale name (`https://<machine>.<tailnet>.ts.net`) through
     /// `tailscale serve`, as `kl serve --tailscale` does. Lets the background service use it too.
     pub tailscale: bool,
+    /// Extra Web Push service hosts the server may POST to, besides the built-in browser push services
+    /// (matched on a dot boundary, like the built-in ones).
+    pub push_extra_hosts: Vec<String>,
 }
 
 impl Default for Config {
@@ -45,6 +48,7 @@ impl Default for Config {
             pair_without_password: true,
             codex_server: true,
             tailscale: false,
+            push_extra_hosts: Vec::new(),
         }
     }
 }
@@ -76,6 +80,17 @@ mod tests {
         let c = Config::load(&p).unwrap();
         assert_eq!(c.port, 5000);
         assert_eq!(c.history_days, 30);
+        assert!(c.push_extra_hosts.is_empty());
+    }
+
+    #[test]
+    fn push_extra_hosts_load() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("config.toml");
+        fs::write(&p, "push_extra_hosts = [\"push.example.net\"]\n").unwrap();
+        assert_eq!(Config::load(&p).unwrap().push_extra_hosts, vec!["push.example.net".to_string()]);
+        fs::write(&p, "push_test_endpoint = \"http://127.0.0.1:9000\"\n").unwrap();
+        assert!(Config::load(&p).is_err(), "the test-only push endpoint is an environment variable, never a config key");
     }
 
     #[test]

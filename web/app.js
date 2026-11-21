@@ -294,6 +294,7 @@ async function signOut(errEl) {
     if (errEl) errEl.textContent = "Couldn't sign out. Check the connection and try again.";
     return;
   }
+  await dropLocalSub(); // the server dropped it with the device; the browser must not keep it either
   app.me = null;
   if (app.events) { app.events.close(); app.events = null; }
   if (app.poll) { clearInterval(app.poll); app.poll = null; }
@@ -650,6 +651,7 @@ function metaline(el, s, withTty) {
 async function openSession(id, push = true) {
   if (push) history.pushState({ s: id }, '', `/?s=${encodeURIComponent(id)}`);
   setView('detail');
+  closeNotes(id);
   app.detailId = id; app.detailV = ''; app.terminal = null;
   app.detailSession = app.sessions.find(x => x.id === id) || null;
   // The same conversation again (e.g. back from its Screen view) keeps its cards and anything typed in them.
@@ -948,6 +950,272 @@ async function loadApprovals() {
   if (app.approvals.length > before && navigator.vibrate && navigator.userActivation && navigator.userActivation.hasBeenActive) navigator.vibrate(80);
 }
 
+// ---------- Notifications (Web Push) ----------
+const PUSH_PRIVACY = "Notifications travel through your browser's push service (Google, Apple or Mozilla), encrypted: it can see when one arrives, not what it says. They show the agent and the session title, which is the start of your first message.";
+const TARGET_CACHE = 'kl-open'; // sw.js keeps a tapped notification's session here for a page that was frozen
+const TARGET_KEY = '/__kl/open';
+
+function isIOS() {
+  const ua = navigator.userAgent;
+  // iPadOS asks for the desktop site and says "Macintosh": a Mac has no touch screen.
+  return /iPhone|iPad|iPod/.test(ua) || ((/Macintosh/.test(ua) || 'standalone' in navigator) && navigator.maxTouchPoints > 1);
+}
+function standalone() { return matchMedia('(display-mode: standalone)').matches || navigator.standalone === true; }
+// How lasting this address is: a subscription belongs to the page's origin.
+function originKind(host = location.hostname) {
+  if (host.endsWith('.trycloudflare.com')) return 'quick-tunnel';
+  if (host.endsWith('.ts.net')) return 'tailscale';
+  if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]') return 'localhost';
+  if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host) || host.endsWith('.local')) return 'lan';
+  return 'other';
+}
+function keyBytes(b64) {
+  const s = atob(b64.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64.length + 3) % 4));
+  return Uint8Array.from(s, c => c.charCodeAt(0));
+}
+function b64url(buf) { return btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
+// The server's endpointHash: the first 8 bytes of SHA-256, hex (the endpoint itself never comes back).
+async function endpointHash(endpoint) {
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(endpoint));
+  return [...new Uint8Array(d).slice(0, 8)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+const within = (p, ms) => Promise.race([p, new Promise(r => setTimeout(() => r(undefined), ms))]);
+function pushCapable() { return 'PushManager' in window && 'Notification' in window && 'serviceWorker' in navigator && !!window.isSecureContext; }
+// Never `serviceWorker.ready` without a limit: it waits forever where the worker cannot register (self-signed LAN).
+async function swReg() {
+  if (!('serviceWorker' in navigator)) return null;
+  try { return (await within(navigator.serviceWorker.getRegistration(), 3000)) || null; } catch { return null; }
+}
+async function localSub(reg) { try { return (await reg.pushManager.getSubscription()) || null; } catch { return null; } }
+function keyMatches(sub, publicKey) {
+  const k = sub.options && sub.options.applicationServerKey;
+  return !k || b64url(k) === publicKey;
+}
+const subscribe = (reg, publicKey) => reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(publicKey) });
+const putSub = sub => api('/api/push/subscription', { method: 'PUT', body: JSON.stringify(sub.toJSON()) });
+
+// Where notifications stand on this phone.
+async function pushInfo() {
+  if (isIOS() && !standalone()) return { state: 'ios' };
+  if (!pushCapable()) return { state: 'unavailable' };
+  const reg = await swReg();
+  if (!reg) return { state: 'nosw' };
+  const r = await api('/api/push');
+  if (!r.ok) return { state: 'error', error: r.status === 503 ? r.body.error : '' };
+  const s = r.body;
+  if (Notification.permission === 'denied') return { state: 'blocked' };
+  const sub = await localSub(reg);
+  const on = Notification.permission === 'granted' && !!sub && s.subscribed && (await endpointHash(sub.endpoint)) === s.endpointHash;
+  return { state: on ? 'on' : 'off', s, reg, sub };
+}
+
+// Self-heal (boot, back on screen): permission granted and a subscription in this browser, but the server has none,
+// another one, or the key changed. An endpoint the server dropped (404/410) is never put back.
+let healing = null;
+function reconcilePush() {
+  if (!healing) healing = healPush().catch(() => {}).finally(() => { healing = null; });
+  return healing;
+}
+async function healPush() {
+  if (!app.me || !pushCapable() || Notification.permission !== 'granted') return;
+  const reg = await swReg();
+  let sub = reg && await localSub(reg);
+  if (!sub) return;
+  const r = await api('/api/push');
+  if (!r.ok) return;
+  const s = r.body;
+  if (keyMatches(sub, s.publicKey)) {
+    if (s.subscribed && (await endpointHash(sub.endpoint)) === s.endpointHash) return;
+  } else {
+    await sub.unsubscribe();
+    sub = await subscribe(reg, s.publicKey);
+  }
+  const put = await putSub(sub);
+  if (put.status === 409 && put.body.code === 'gone') {
+    // The push service dropped this one, but the phone had notifications on (it still holds a subscription):
+    // replace it, as Turn on does.
+    await sub.unsubscribe().catch(() => {});
+    await putSub(await subscribe(reg, s.publicKey));
+  }
+}
+
+async function dropLocalSub() {
+  const reg = await swReg();
+  const sub = reg && await localSub(reg);
+  if (sub) await within(sub.unsubscribe().catch(() => {}), 3000);
+}
+
+// The app is on screen and in front (a desktop window behind others is not): no push for this phone while it
+// is, the card and the vibration are enough.
+const looking = () => document.visibilityState === 'visible' && document.hasFocus();
+function reportPresence(visible) {
+  if (!app.me) return;
+  const body = JSON.stringify({ visible });
+  if (!visible && navigator.sendBeacon && navigator.sendBeacon('/api/presence', new Blob([body], { type: 'application/json' }))) return;
+  api('/api/presence', { method: 'POST', body, keepalive: !visible });
+}
+
+// A session's notifications go once its conversation is open.
+async function closeNotes(id) {
+  const reg = await swReg();
+  if (!reg || !reg.getNotifications) return;
+  try { for (const n of await reg.getNotifications({ tag: `s:${id}` })) n.close(); } catch { /* not supported */ }
+}
+
+// The session a tapped notification asked for, if the service worker's message did not reach this page.
+async function takeTarget() {
+  if (!('caches' in window)) return null;
+  try {
+    const c = await caches.open(TARGET_CACHE);
+    const r = await c.match(TARGET_KEY);
+    if (!r) return null;
+    await c.delete(TARGET_KEY);
+    const t = await r.json();
+    return Date.now() - t.at < 120000 && typeof t.sessionId === 'string' ? t.sessionId : null;
+  } catch { return null; }
+}
+function goSession(id) {
+  if (!app.me || !id) return;
+  if (app.view === 'detail' && app.detailId === id) { loadDetail(false); return; }
+  openSession(id);
+}
+
+function blockedText() {
+  if (isIOS()) return 'Notifications are blocked for Kiteline. Allow them in Settings → Notifications → Kiteline, then come back.';
+  const ua = navigator.userAgent;
+  if (!/Android/.test(ua)) return "Notifications are blocked for this site. Allow them in the browser's site settings, then come back.";
+  const browser = /SamsungBrowser/.test(ua) ? 'Samsung Internet' : /Firefox/.test(ua) ? 'Firefox' : /EdgA/.test(ua) ? 'Edge' : /Chrome/.test(ua) ? 'Chrome' : 'your browser';
+  return `Notifications are blocked for this site. Allow them in Settings → Apps → ${browser} → Notifications, or the site settings in the browser, then come back.`;
+}
+
+// Settings → Notifications. Re-rendered after every change and when the app comes back on screen. `note`: a line
+// to show with the new state (why it changed).
+async function renderPush(box, note = '') {
+  const gen = box.gen = (box.gen || 0) + 1;
+  const row = (t, d, ...rest) => h('li', { class: rest.length ? 'push' : null }, h('span', { class: 'main' }, h('span', { class: 't' }, t), d ? h('span', { class: 'd' }, d) : null), ...rest);
+  const put = (...nodes) => { if (box.gen === gen) box.replaceChildren(...nodes.flat().filter(Boolean)); };
+  if (!box.firstChild) put(h('ul', { class: 'set' }, row('Push notifications', 'Checking…')));
+  const info = await pushInfo();
+  if (box.gen !== gen || !box.isConnected) return;
+  const say = d => put(h('ul', { class: 'set' }, row('Push notifications', d)));
+  switch (info.state) {
+    case 'ios': return say('On iPhone, notifications work only in the Home Screen app. Share → Add to Home Screen, open Kiteline from there and sign in again, then turn them on here.');
+    case 'unavailable': return say("This browser can't show notifications from Kiteline.");
+    case 'nosw': return say('Notifications need a trusted HTTPS address (Tailscale or a tunnel).');
+    case 'blocked': return say(blockedText());
+    case 'error': {
+      const again = h('button', { class: 'btn line', type: 'button', onclick: () => { box.replaceChildren(); renderPush(box); } }, 'Try again');
+      return put(h('ul', { class: 'set' }, row('Push notifications', info.error || "Couldn't check notifications. Try again.", again)));
+    }
+  }
+  const kind = originKind();
+  const where = kind === 'quick-tunnel'
+    ? h('p', { class: 'set-note above', text: 'This address changes each time Kiteline restarts, so notifications stop after a restart. For a fixed address, run kl serve --tailscale (see kl doctor).' })
+    : kind === 'localhost' ? h('p', { class: 'set-note above', text: 'Opened on this computer: notifications reach this browser only.' }) : null;
+  const privacy = h('p', { class: 'set-note', text: PUSH_PRIVACY });
+  const err = h('p', { class: 'err', role: 'alert' });
+  if (info.state === 'off') {
+    err.textContent = note;
+    const on = h('button', { class: 'btn line', type: 'button' }, 'Turn on');
+    on.addEventListener('click', () => {
+      // The permission prompt comes straight from this tap: browsers refuse it otherwise.
+      const asked = Notification.permission === 'default' ? Notification.requestPermission() : Promise.resolve(Notification.permission);
+      turnOn(box, info, asked, on, err);
+    });
+    return put(where, h('ul', { class: 'set' }, row('Push notifications', 'Get a notification when an agent needs you or finishes, even with the app closed.', on, err)), privacy);
+  }
+  const s = info.s;
+  const done = h('p', { class: 'set-msg', role: 'status', text: note });
+  const test = h('button', { class: 'btn line', type: 'button' }, 'Send test notification');
+  test.addEventListener('click', async () => {
+    test.disabled = true; done.textContent = ''; err.textContent = '';
+    const r = await api('/api/push/test', { method: 'POST', body: '{}' });
+    test.disabled = false;
+    if (r.ok) { done.textContent = 'Sent to the push service. It should arrive in a few seconds.'; return; }
+    if (r.body.status === 'gone') {
+      // The server dropped the subscription: this browser asks for a new one (self-heal), and the state is redrawn.
+      await reconcilePush();
+      renderPush(box, 'The push service had dropped this subscription. Try the test again.');
+      return;
+    }
+    err.textContent = r.body.error ? `Not sent: ${r.body.error}.` : `Not sent (${r.status}).`;
+  });
+  const off = h('button', { class: 'textbtn', type: 'button' }, 'Turn off notifications');
+  off.addEventListener('click', async () => {
+    off.disabled = true; err.textContent = '';
+    // Unsubscribed in the browser too, so it stays off even if the server call fails (the service then answers 410).
+    try { await info.sub.unsubscribe(); } catch { /* already gone */ }
+    const r = await api('/api/push/subscription', { method: 'DELETE' });
+    off.disabled = false;
+    if (!r.ok) { err.textContent = r.body.error || "Couldn't reach the computer; notifications are off in this browser."; return; }
+    renderPush(box);
+  });
+  const toggle = (title, sub, label, key, value) => {
+    const e2 = h('p', { class: 'err', role: 'alert' });
+    const b = h('button', { class: 'btn line', type: 'button' }, label);
+    b.addEventListener('click', async () => {
+      b.disabled = true; e2.textContent = '';
+      const r = await api('/api/push/settings', { method: 'PUT', body: JSON.stringify({ [key]: value }) });
+      b.disabled = false;
+      if (r.ok) renderPush(box); else e2.textContent = r.body.error || `Not saved (${r.status})`;
+    });
+    return row(title, sub, b, e2);
+  };
+  put(where,
+    h('ul', { class: 'set' },
+      h('li', { class: 'push stack' },
+        h('span', { class: 'main' }, h('span', { class: 't' }, 'Push notifications'),
+          h('span', { class: 'd' }, s.lastError ? `Last notification failed: ${s.lastError}.` : 'On for this phone.')),
+        h('span', { class: 'acts' }, test, off), done, err),
+      s.showDetails
+        ? toggle('Show the command in notifications', 'Shown: the tool and the command too, also on the lock screen.', 'Hide', 'showDetails', false)
+        : toggle('Show the command in notifications', 'Hidden: only the agent and the session title.', 'Show', 'showDetails', true),
+      s.finished
+        ? toggle('When an agent finishes', 'On', 'Turn off', 'finished', false)
+        : toggle('When an agent finishes', 'Off', 'Turn on', 'finished', true)),
+    privacy);
+}
+
+// A browser whose push service is off or unreachable never settles subscribe(); a first registration with the
+// push service can take half a minute (seen with FCM on a fresh desktop profile), so wait a minute and say so.
+const PUSH_WAIT_MS = 60000;
+const PUSH_SLOW_MS = 10000;
+const TIMED_OUT = new Error('timed out');
+
+async function turnOn(box, info, asked, btn, err) {
+  btn.disabled = true; btn.textContent = 'Turning on…'; err.textContent = '';
+  const fail = msg => { btn.disabled = false; btn.textContent = 'Turn on'; err.textContent = msg; };
+  let perm;
+  // No time limit on the prompt itself: it waits for the person.
+  try { perm = await asked; } catch { perm = Notification.permission; }
+  if (perm !== 'granted') return renderPush(box); // denied → Blocked; dismissed → still Off
+  let timer;
+  const slow = setTimeout(() => { if (btn.disabled) btn.textContent = 'Still waiting for the push service…'; }, PUSH_SLOW_MS);
+  const deadline = new Promise((_, no) => { timer = setTimeout(() => no(TIMED_OUT), PUSH_WAIT_MS); });
+  deadline.catch(() => {});
+  const step = p => Promise.race([p, deadline]);
+  try {
+    const reg = info.reg.active ? info.reg : await within(navigator.serviceWorker.ready, 5000);
+    if (!reg) return fail('The app is still starting. Try again in a moment.');
+    let sub = await step(localSub(reg));
+    if (sub && !keyMatches(sub, info.s.publicKey)) { await step(sub.unsubscribe()); sub = null; }
+    if (!sub) sub = await step(subscribe(reg, info.s.publicKey));
+    let r = await step(putSub(sub));
+    if (r.status === 409 && r.body.code === 'gone') {
+      // The browser kept a subscription the push service already dropped: ask for a new one.
+      await step(sub.unsubscribe());
+      sub = await step(subscribe(reg, info.s.publicKey));
+      r = await step(putSub(sub));
+    }
+    if (!r.ok) return fail(`Couldn't turn on notifications: ${r.body.error || `error ${r.status}`}.`);
+    renderPush(box);
+  } catch (e) {
+    fail(e === TIMED_OUT ? "Couldn't reach the push service. Try again." : `Couldn't turn on notifications: ${(e && e.message) || 'the browser refused'}.`);
+  } finally {
+    clearTimeout(timer); clearTimeout(slow);
+  }
+}
+
 // ---------- Screens: settings ----------
 async function settings(push = true) {
   if (push) history.pushState({ settings: 1 }, '', '/?settings');
@@ -956,8 +1224,8 @@ async function settings(push = true) {
   const r = await api('/api/devices');
   if (app.view !== 'settings') return;
   const devices = r.ok ? r.body.devices || [] : [];
-  const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
-  const ios = /iPhone|iPad/.test(navigator.userAgent);
+  const ios = isIOS();
+  const notif = app.pushBox = h('div', { class: 'notif' });
   const row = (t, d, cls) => h('li', { class: cls }, h('span', { class: 'main' }, h('span', { class: 't' }, t), d ? h('span', { class: 'd' }, d) : null));
   const seen = iso => { const a = ago(iso); return a === 'now' ? 'seen now' : `seen ${a} ago`; };
   const signErr = h('p', { class: 'err signout-err', role: 'alert' });
@@ -969,15 +1237,16 @@ async function settings(push = true) {
       [`${d.status.charAt(0).toUpperCase()}${d.status.slice(1)}, ${seen(d.lastSeenAt)} · `, h('span', { class: 'm', text: d.id })]))),
     h('p', { class: 'cap-note', text: 'To remove a device, on your computer:' }),
     desk('kl devices revoke <id>'),
-    h('div', { class: 'head' }, 'Notifications'),
-    h('ul', { class: 'set' }, row(['Push notifications', h('span', { class: 'pill soon', text: 'Coming soon' })], 'For now, cards show only while the app is open.')),
-    standalone ? null : [h('div', { class: 'head' }, 'Home screen'),
-      h('ul', { class: 'set' }, row('Add to Home screen', ios ? 'In Safari: Share → Add to Home Screen.' : 'Browser menu → Install app / Add to Home screen.'))],
+    h('div', { class: 'head' }, 'Notifications'), notif,
+    // On an iPhone outside the Home Screen app, the Notifications part already says how to add it.
+    standalone() || ios ? null : [h('div', { class: 'head' }, 'Home screen'),
+      h('ul', { class: 'set' }, row('Add to Home screen', 'Browser menu → Install app / Add to Home screen.'))],
     h('div', { class: 'head' }, 'About'),
     h('ul', { class: 'set' },
       h('li', { class: 'short' }, h('span', { class: 'main', text: 'Version' }), h('span', { class: 'v', text: app.version || '' })),
       h('li', { class: 'short' }, h('span', { class: 'main', text: 'Connection' }), h('span', { class: 'v', text: location.origin }))),
     h('button', { class: 'signout', type: 'button', onclick: () => signOut(signErr) }, 'Sign out this phone'), signErr);
+  renderPush(notif);
 }
 
 // ---------- Navigation ----------
@@ -1038,8 +1307,25 @@ function listen() {
 setInterval(() => { if (app.view === 'list' && app.me && document.visibilityState === 'visible') renderList(); }, 30000);
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && app.me) { loadSessions(); loadApprovals(); if (app.view === 'detail') loadDetail(false); }
+  const on = document.visibilityState === 'visible';
+  reportPresence(looking());
+  if (!on || !app.me) return;
+  loadSessions(); loadApprovals(); if (app.view === 'detail') loadDetail(false);
+  reconcilePush();
+  takeTarget().then(goSession);
+  // Back from the system settings (permission changed) or from a test notification.
+  if (app.view === 'settings' && app.pushBox && app.pushBox.isConnected) renderPush(app.pushBox);
 });
+window.addEventListener('pagehide', () => reportPresence(false));
+window.addEventListener('focus', () => reportPresence(looking()));
+window.addEventListener('blur', () => reportPresence(false));
+setInterval(() => { if (looking()) reportPresence(true); }, 20000);
+// A tapped notification, sent by the service worker to this open page.
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', e => {
+    if (e.data && e.data.type === 'open' && typeof e.data.sessionId === 'string') { takeTarget(); goSession(e.data.sessionId); }
+  });
+}
 window.addEventListener('popstate', () => app.me && route());
 $('#back').addEventListener('click', back);
 $('#menu').addEventListener('click', () => settings());
@@ -1075,10 +1361,13 @@ async function boot() {
   // Already in the app (the event stream closed and came back): keep the view and anything typed in it.
   const resume = !!app.me && ['list', 'detail', 'screen', 'settings', 'paired'].includes(app.view);
   app.me = d;
+  reportPresence(looking());
+  reconcilePush();
   await Promise.all([loadSessions(), loadApprovals()]);
   if (resume) { if (app.view === 'detail') loadDetail(false); listen(); return; }
   if (app.pairing) { app.pairing = false; paired(); } else route();
   listen();
+  takeTarget().then(goSession);
 }
 
 if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('/sw.js').catch(() => {});

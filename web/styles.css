@@ -145,7 +145,6 @@ main[data-view="detail"], main[data-view="screen"] { display: flex; flex-directi
 .pill.needs { color: var(--needs); background: var(--needs-bg); }
 .pill.working { color: var(--working); background: var(--working-bg); }
 .pill.open { color: var(--open); background: var(--open-bg); }
-.pill.soon { color: var(--working); background: var(--working-bg); }
 
 /* ---------- Approval card: the only box. Desk cap (your terminal) on a paper sheet ---------- */
 .cards { display: flex; flex-direction: column; gap: 12px; }
@@ -299,6 +298,17 @@ h1.lede.spaced { margin-top: 20px; }
 .signout:active { background: var(--press); }
 .signout-err { margin: 4px 16px 0; }
 .load-err { margin: 0 16px 12px; }
+/* Notifications: rows with a control on the right; the "on" row puts its two controls on a line of their own.
+   Errors and the test result sit in the row they belong to. */
+.set li.push { flex-wrap: wrap; }
+.set li.push > .err, .set li.push > .set-msg { flex-basis: 100%; margin: 0; }
+.set li.stack .main { flex-basis: 100%; }
+.set .acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.set .acts .textbtn { min-height: 48px; color: var(--ink); font-size: 16px; }
+.set-msg { font-size: 14px; line-height: 20px; color: var(--muted); }
+.set-msg:empty { display: none; }
+.set-note { margin: 12px 16px 0; font-size: 14px; line-height: 20px; color: var(--muted); }
+.set-note.above { margin: 0 16px 12px; }
 
 /* ---------- Motion: feedback only. Reduced motion: everything instant, the kite still ---------- */
 @media (prefers-reduced-motion: no-preference) {

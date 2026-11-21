@@ -33,11 +33,18 @@ pub struct Codex {
     threads: Mutex<HashSet<String>>,
     /// JSON-RPC request id (as text) → hub approval id.
     requests: Mutex<HashMap<String, String>>,
+    /// The first pass over the server's threads has ended: approvals before that are re-deliveries of
+    /// requests made before Kiteline (re)started, already notified then.
+    caught_up: std::sync::atomic::AtomicBool,
 }
 
 impl Codex {
     pub fn connected(&self) -> bool {
         self.out.lock().unwrap().is_some()
+    }
+
+    pub fn caught_up(&self) -> bool {
+        self.caught_up.load(Ordering::Relaxed)
     }
 
     pub fn has_thread(&self, id: &str) -> bool {
@@ -166,6 +173,7 @@ async fn session(app: &Arc<App>, socket: &Path) -> anyhow::Result<()> {
         // New threads only accept resume after their first turn: keep polling.
         loop {
             follow_threads(&a2).await;
+            a2.codex.caught_up.store(true, Ordering::Relaxed);
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     });
@@ -271,12 +279,18 @@ pub fn approval_from(method: &str, p: &Value) -> Approval {
         mode: String::new(),
         created_at: Utc::now(),
         input_key: String::new(),
+        push_key: match p.get("itemId").and_then(Value::as_str) {
+            Some(item) if !thread.is_empty() => format!("codex:{thread}:{item}"),
+            _ => String::new(),
+        },
+        replay: false,
     }
 }
 
 fn approval(app: &Arc<App>, method: &str, rpc_id: Value, params: Value) {
     let mut a = approval_from(method, &params);
     a.id = format!("cx{}", rand_hex());
+    a.replay = !app.codex.caught_up();
     let hub_id = a.id.clone();
     let Some(rx) = app.hub.add(a) else { return };
     app.codex.requests.lock().unwrap().insert(rpc_id.to_string(), hub_id);
@@ -315,6 +329,7 @@ mod tests {
             ("codex:t1", "Command", "pwd > where.txt", "/w/proj")
         );
         assert!(!a.detail.contains("proposedExecpolicyAmendment"));
+        assert_eq!(a.push_key, "codex:t1:call_1", "the same request after a reconnect is notified once");
         let f = approval_from("item/fileChange/requestApproval", &json!({ "threadId": "t2", "reason": "patch src/x.rs" }));
         assert_eq!((f.tool.as_str(), f.summary.as_str()), ("Edit files", "patch src/x.rs"));
     }
