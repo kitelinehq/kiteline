@@ -13,6 +13,8 @@ use rust_embed::RustEmbed;
 #[include = "*.webmanifest"]
 #[include = "*.png"]
 #[include = "*.svg"]
+#[include = "*.woff2"]
+#[include = "fonts/*-OFL.txt"]
 #[exclude = "test/*"]
 pub struct Assets;
 

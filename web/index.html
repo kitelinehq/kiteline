@@ -2,30 +2,31 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
 <title>Kiteline</title>
 <meta name="description" content="Your coding agents, from your phone">
-<meta name="theme-color" content="#1b1916">
+<meta name="theme-color" content="#f7f5f0" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#151310" media="(prefers-color-scheme: dark)">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Kiteline">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/icon-180.png">
+<link rel="preload" href="/fonts/schibsted-grotesk-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/commit-mono-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/styles.css">
 <script src="/app.js" defer></script>
 </head>
 <body>
 <header class="bar" id="bar">
-  <button class="icon-btn" id="back" aria-label="Back" hidden>‹</button>
-  <h1 id="title">Kiteline</h1>
+  <span class="brand" id="brand"><svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><rect width="64" height="64" rx="14" fill="#1b1916"/><path d="M32 9 47 30 32 52Z" fill="#e3952a"/><path d="M32 9 17 30 32 52Z" fill="#f2a93b"/></svg>Kiteline</span>
+  <button class="back" id="back" type="button" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M14.5 6l-6 6 6 6"/></svg><span id="backlabel">Sessions</span></button>
   <span class="conn" id="conn" role="status" aria-live="polite"></span>
-  <button class="icon-btn" id="menu" aria-label="Settings" hidden>⋯</button>
+  <button class="textbtn" id="menu" type="button" hidden>Settings</button>
 </header>
-<main id="main" tabindex="-1">
-  <p class="muted center pad">Loading…</p>
-</main>
-<noscript><p class="pad">Kiteline needs JavaScript.</p></noscript>
+<main id="main" tabindex="-1"></main>
+<noscript><p class="lede">Kiteline needs JavaScript.</p></noscript>
 </body>
 </html>

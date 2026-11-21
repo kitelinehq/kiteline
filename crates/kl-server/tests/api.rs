@@ -214,6 +214,35 @@ async fn cross_origin_and_headers() {
 }
 
 #[tokio::test]
+async fn web_app_serves_fonts_and_styles() {
+    let e = env();
+    let r = svc(&e.app, "127.0.0.1:4000");
+    for (path, mime) in [
+        ("/fonts/commit-mono-latin-400-normal.woff2", "font/woff2"),
+        ("/fonts/schibsted-grotesk-latin-wght-normal.woff2", "font/woff2"),
+        ("/fonts/schibsted-grotesk-latin-ext-wght-normal.woff2", "font/woff2"),
+        ("/styles.css", "text/css"),
+    ] {
+        let res = r.clone().oneshot(get(path, None)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), mime, "{path}");
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        assert!(!bytes.is_empty(), "{path} is empty");
+        if mime == "font/woff2" {
+            assert_eq!(&bytes[..4], b"wOF2", "{path} is a woff2 file");
+        }
+    }
+    for path in ["/fonts/CommitMono-OFL.txt", "/fonts/SchibstedGrotesk-OFL.txt"] {
+        let (s, _, _) = call(&r, get(path, None)).await;
+        assert_eq!(s, StatusCode::OK, "licence text ships with the font: {path}");
+    }
+    for path in ["/test/ui.test.js", "/test/package.json"] {
+        let (s, _, _) = call(&r, get(path, None)).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{path} is not served");
+    }
+}
+
+#[tokio::test]
 async fn tunnel_request_is_not_local_and_cookie_is_secure_over_https() {
     let e = env();
     e.files.set_password("correct horse").unwrap();

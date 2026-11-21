@@ -30,3 +30,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ----------------------------------------------------------------------
+
+Fonts (web/fonts), served with the phone app:
+
+- Schibsted Grotesk. Copyright 2023 The Schibsted-Grotesk Project Authors
+  (https://github.com/schibsted/schibsted-grotesk)
+- Commit Mono. Copyright 2023 Commit Mono authors (https://github.com/eigilnikolajsen/commit-mono)
+
+Both are licensed under the SIL Open Font License, Version 1.1. The full licence texts are in
+web/fonts/SchibstedGrotesk-OFL.txt and web/fonts/CommitMono-OFL.txt, and the binary also serves them
+at /fonts/SchibstedGrotesk-OFL.txt and /fonts/CommitMono-OFL.txt.
