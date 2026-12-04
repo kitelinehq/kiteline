@@ -8,13 +8,15 @@
 #  4. a dry run by hand: `workflow_dispatch` (or `workflow_call` from ci.yml) builds everything and runs the
 #     package install tests like a tag does, but never publishes (only a tag push publishes; input
 #     draft_release adds a throwaway DRAFT pre-release, deleted again, which creates no tag; skip_macos /
-#     arm64_optional relax the Homebrew tests, only by hand). A newer dispatch / PR run on a ref cancels the
-#     older one; tag runs never;
+#     arm64_optional relax the Homebrew tests, only by hand). Only a newer pull request run cancels the older
+#     one; dry runs and tag runs never;
 #  5. the packages job (and its install tests) also waits for the global build, so it sees sha256.sum;
 #  6. least privilege: `contents: read` + `actions: read` (the install tests can fetch the artifacts of an
 #     earlier run); `contents: write` only on host, announce and the packages call (dry-run draft release);
 #  7. timeout-minutes on every job;
-#  8. `rustup toolchain install` (rust-toolchain.toml) before dist/cargo in plan, builds and host.
+#  8. `rustup toolchain install` (rust-toolchain.toml) before dist/cargo in plan, builds and host;
+#  9. dist from its checksummed release tarball (packaging/install-dist.sh) instead of `curl | sh`; every
+#     action pinned to a commit (dist-workspace.toml [dist.github-action-commits]).
 # `allow-dirty = ["ci"]` in dist-workspace.toml keeps `dist plan`/`dist host` from rejecting the patched
 # file, but also makes `dist generate` refuse, so it is commented out for the generate run.
 # Usage: packaging/dist-generate.sh [--check]   (--check: fail if the committed release.yml is stale)
@@ -37,7 +39,7 @@ perl -0pi -e 's#\non:\n  pull_request:\n#\non:\n  pull_request:\n  \# Dry run by
 # 6. Least privilege: read by default (actions: read lets the install tests fetch an earlier run's
 #    artifacts); contents: write only where a release is written: host, announce, and the packages call
 #    (its only writing job is the dry-run draft release, see release-packages.yml).
-perl -0pi -e 's#\npermissions:\n  "contents": "write"\n#\npermissions:\n  "contents": "read"\n  "actions": "read"\n\n\# A newer dry run or pull request run on the same ref cancels the older one; tag runs are never cancelled.\nconcurrency:\n  group: release-\$\{\{ github.event_name \}\}-\$\{\{ github.ref \}\}\n  cancel-in-progress: \$\{\{ github.event_name != \x27push\x27 \}\}\n#' "$WF"
+perl -0pi -e 's#\npermissions:\n  "contents": "write"\n#\npermissions:\n  "contents": "read"\n  "actions": "read"\n\n\# Only a newer pull request run cancels an older one; every dry run and tag run is its own group: never cancelled, never queued.\nconcurrency:\n  group: release-\$\{\{ github.event_name == \x27pull_request\x27 && github.ref || github.run_id \}\}\n  cancel-in-progress: \$\{\{ github.event_name == \x27pull_request\x27 \}\}\n#' "$WF"
 for j in host announce; do
   perl -0pi -e "s#\n  $j:\n#\n  $j:\n    permissions:\n      \"contents\": \"write\"\n#" "$WF"
 done
@@ -49,8 +51,15 @@ perl -0pi -e 's#(  custom-release-packages:\n(?:    .*\n|      .*\n)*?    needs:
 perl -0pi -e 's#(\n  plan:\n    runs-on: .*\n)#$1    timeout-minutes: 15\n#; s#(\n    runs-on: \$\{\{ matrix\.runner \}\}\n)#$1    timeout-minutes: 60\n#; s#(\n  build-global-artifacts:\n(?:    .*\n|      .*\n)*?    runs-on: .*\n)#$1    timeout-minutes: 20\n#; s#(\n  host:\n(?:    .*\n|      .*\n)*?    runs-on: .*\n)#$1    timeout-minutes: 20\n#; s#(\n  announce:\n(?:    .*\n|      .*\n)*?    runs-on: .*\n)#$1    timeout-minutes: 10\n#' "$WF"
 # 8. The pinned Rust toolchain (rust-toolchain.toml) right after checkout in every job that runs dist or
 #    cargo: rustup >= 1.28 does not install it by itself.
-perl -0pi -e 's#(\n  (plan|build-local-artifacts|build-global-artifacts|host):\n(?:    .*\n|      .*\n|        .*\n|          .*\n|\s*\#.*\n)*?      - uses: actions/checkout\@v6\n        with:\n          persist-credentials: false\n          submodules: recursive\n)#$1      - name: Install the pinned Rust toolchain (rust-toolchain.toml)\n        run: rustup toolchain install\n#g' "$WF"
+perl -0pi -e 's#(\n  (plan|build-local-artifacts|build-global-artifacts|host):\n(?:    .*\n|      .*\n|        .*\n|          .*\n|\s*\#.*\n)*?      - uses: actions/checkout\@[0-9a-f]{40}\n        with:\n          persist-credentials: false\n          submodules: recursive\n)#$1      - name: Install the pinned Rust toolchain (rust-toolchain.toml)\n        run: rustup toolchain install\n#g' "$WF"
 [ "$(grep -c '^        run: rustup toolchain install$' "$WF")" = 4 ] || die "toolchain patch failed in $WF"
+# 9. dist itself from its release tarball, sha256 checked (packaging/install-dist.sh), not `curl | sh`.
+n=$(grep -c '^        run: "curl --proto .*cargo-dist-installer.sh | sh"$' "$WF" || true); [ "$n" = 1 ] || die "expected 1 dist installer in the plan job, found $n"
+n=$(grep -c '^        run: \${{ matrix.install_dist.run }}$' "$WF" || true); [ "$n" = 1 ] || die "expected 1 matrix dist installer, found $n"
+perl -pi -e 's#^        run: "curl --proto .*cargo-dist-installer\.sh \| sh"$#        run: packaging/install-dist.sh#; s#^        run: \$\{\{ matrix\.install_dist\.run \}\}$#        run: packaging/install-dist.sh#' "$WF"
+if grep -q 'cargo-dist-installer.sh\|install_dist.run' "$WF"; then die "dist installer left in $WF"; fi
+# Actions are pinned by dist-workspace.toml [dist.github-action-commits]; fail if one is not.
+if grep -E '^\s*(- )?uses: ' "$WF" | grep -v 'uses: \./' | grep -vqE '@[0-9a-f]{40}$'; then die "unpinned action in $WF"; fi
 if grep -q 'uses: \$/' "$WF"; then die "unpatched custom job reference left in $WF"; fi
 if grep -q 'secrets: inherit' "$WF"; then die "secrets: inherit left in $WF"; fi
 grep -q -- '--draft artifacts/\*$' "$WF" && grep -q 'gh release edit .* --draft=false$' "$WF" || die "draft release patch failed in $WF"

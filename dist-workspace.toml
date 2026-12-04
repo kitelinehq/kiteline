@@ -1,7 +1,7 @@
 [workspace]
 members = ["cargo:."]
 
-# Release pipeline config for cargo-dist (`dist`). Spikes 5 and 5b proved this setup end to end.
+# Release pipeline config for cargo-dist (`dist`).
 # After editing, regenerate the workflow with `dist generate` (CI fails if release.yml is stale).
 # See docs/release.md.
 [dist]
@@ -16,7 +16,7 @@ targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux
 # (packaging/homebrew). Both are built by the release-packages job below.
 installers = []
 install-updater = false
-# .tar.gz, not dist's default .tar.xz: GNU tar on minimal Debian has no `xz` (spike 5 #6).
+# .tar.gz, not dist's default .tar.xz: GNU tar on minimal Debian has no `xz`.
 unix-archive = ".tar.gz"
 checksum = "sha256"
 source-tarball = false
@@ -32,7 +32,15 @@ global-artifacts-jobs = ["./release-packages"]
 allow-dirty = ["ci"]
 
 # Build the Apple silicon archive on the Intel macOS runner (cross-compiled; the linker signs it ad hoc), so a
-# tag run never waits for a macos-15 arm64 runner, which GitHub does not always assign (PM decision D31).
+# tag run never waits for a macos-15 arm64 runner, which GitHub does not always assign.
 # package-tests.yml checks it (lipo -archs, codesign -v) on Intel and installs it with Homebrew on macos-15.
 [dist.github-custom-runners]
 aarch64-apple-darwin = "macos-15-intel"
+
+# Actions in the generated release.yml pinned to commits (the same as in the hand-written workflows):
+# checkout v6.1.0, upload-artifact v7.0.2, download-artifact v8.0.2. packaging/dist-generate.sh fails if any
+# action is left unpinned.
+[dist.github-action-commits]
+"actions/checkout" = "d23441a48e516b6c34aea4fa41551a30e30af803"
+"actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+"actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333"

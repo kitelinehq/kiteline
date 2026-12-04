@@ -192,15 +192,7 @@ jobs:
       - name: Rust toolchain (rust-toolchain.toml; dist plan runs cargo metadata)
         run: rustup toolchain install && cargo --version
       - name: Install dist 0.34.0 (release tarball, sha256 checked)
-        env:
-          DIST_SHA256: 7fee44ff3ff71ed0064b32d4ec62fee6b58bd37c5887b12a86aedddc5af0c7b5   # cargo-dist-x86_64-unknown-linux-gnu.tar.xz
-        run: |
-          f=cargo-dist-x86_64-unknown-linux-gnu.tar.xz
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 2 -o "$RUNNER_TEMP/$f" "https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/$f"
-          echo "$DIST_SHA256  $RUNNER_TEMP/$f" | sha256sum -c -
-          tar -xJf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP"
-          mkdir -p "$HOME/.cargo/bin" && mv "$RUNNER_TEMP/cargo-dist-x86_64-unknown-linux-gnu/dist" "$HOME/.cargo/bin/dist"
-          dist --version
+        run: packaging/install-dist.sh
       - name: dist plan vs installer, workflows, packaging (fake nfpm)
         run: tests/e2e/release-config.sh
 

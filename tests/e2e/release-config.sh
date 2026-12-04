@@ -117,9 +117,12 @@ if command -v ruby >/dev/null 2>&1; then
       j["build-local-artifacts"]["if"].include?("github.event_name == \x27workflow_dispatch\x27") &&
       host["if"].include?("needs.plan.outputs.publishing == \x27true\x27") &&
       pk["needs"].include?("build-global-artifacts") &&
-      d["concurrency"]["cancel-in-progress"] == "${{ github.event_name != \x27push\x27 }}"
+      d["concurrency"]["cancel-in-progress"] == "${{ github.event_name == \x27pull_request\x27 }}" &&
+      d["concurrency"]["group"] == "release-${{ github.event_name == \x27pull_request\x27 && github.ref || github.run_id }}" &&
+      j["plan"]["steps"].any? { |x| x["run"] == "packaging/install-dist.sh" } && j["build-local-artifacts"]["steps"].any? { |x| x["run"] == "packaging/install-dist.sh" } &&
+      !File.read(".github/workflows/release.yml").include?("cargo-dist-installer.sh")
     exit(ok ? 0 : 1)' \
-    && ok "release.yml: workflow_dispatch dry run builds everything, publishes only on a tag push; packages wait for sha256.sum; older dry runs cancelled, tag runs never" \
+    && ok "release.yml: workflow_dispatch dry run builds everything, publishes only on a tag push; packages wait for sha256.sum; only PR runs cancelled; dist from its checksummed tarball" \
     || bad "release.yml dry-run wiring"
   ruby -ryaml -e '
     d = YAML.load_file(".github/workflows/release.yml"); j = d["jobs"]
@@ -130,7 +133,7 @@ if command -v ruby >/dev/null 2>&1; then
     && ok "release.yml: contents: read by default, write only on host, announce and the packages call (draft); every job has timeout-minutes" \
     || bad "release.yml permissions / timeouts"
   grep -A2 '^\[dist.github-custom-runners\]$' dist-workspace.toml | grep -qx 'aarch64-apple-darwin = "macos-15-intel"' \
-    && ok "dist-workspace.toml: Apple silicon archive cross-built on macos-15-intel (D31)" || bad "no aarch64-apple-darwin custom runner"
+    && ok "dist-workspace.toml: Apple silicon archive cross-built on macos-15-intel (no build waits for an arm64 Mac)" || bad "no aarch64-apple-darwin custom runner"
   ruby -ryaml -e '
     j = YAML.load_file(".github/workflows/release-packages.yml")["jobs"]
     t = j["tests"]; dr = j["draft-release"]; st = dr["steps"]; run = st.map { |s| s["run"].to_s }.join("\n")
@@ -183,15 +186,19 @@ if command -v ruby >/dev/null 2>&1; then
     && ok "rust-toolchain.toml pins 1.100.1 (clippy, rustfmt, minimal); every workflow job runs rustup toolchain install before cargo/dist" \
     || bad "toolchain pin: $(cat "$W/tc.txt")"
   # Hand-written workflows: every action pinned to a full commit SHA.
-  n=$(grep -hE '^\s*(- )?uses: ' .github/workflows/ci.yml .github/workflows/release-packages.yml .github/workflows/package-tests.yml \
+  n=$(grep -hE '^\s*(- )?uses: ' .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/release-packages.yml .github/workflows/package-tests.yml \
     | grep -vE 'uses: \./' | grep -vcE 'uses: [^@ ]+@[0-9a-f]{40}( |$)')
-  [ "$n" = 0 ] && ok "ci.yml, release-packages.yml, package-tests.yml: every action pinned to a commit SHA" || bad "$n unpinned actions"
+  [ "$n" = 0 ] && ok "ci.yml, release.yml, release-packages.yml, package-tests.yml: every action pinned to a commit SHA" || bad "$n unpinned actions"
   ruby -ryaml -e '
     d = YAML.load_file(".github/workflows/ci.yml"); st = d["jobs"]["release-config"]["steps"].find { |s| s["name"].to_s.start_with?("Install dist") }
     ok = d["concurrency"]["cancel-in-progress"] == "${{ github.event_name != \x27workflow_dispatch\x27 }}" &&
-      st["env"]["DIST_SHA256"] =~ /\A\h{64}\z/ && st["run"].include?("sha256sum -c") && !st["run"].include?("installer.sh")
+      st["run"] == "packaging/install-dist.sh"
     exit(ok ? 0 : 1)' \
     && ok "ci.yml: runs by hand are not cancelled; dist from its release tarball, sha256 checked (no curl | sh)" || bad "ci.yml concurrency / dist install"
+  [ "$(grep -cE 'sum=[0-9a-f]{64} ;;$' packaging/install-dist.sh)" = 4 ] \
+    && grep -qx "DIST_VERSION=$(sed -n 's/^cargo-dist-version = "\(.*\)"$/\1/p' dist-workspace.toml)" packaging/install-dist.sh \
+    && grep -q '"${got%% \*}" = "$sum"' packaging/install-dist.sh \
+    && ok "install-dist.sh: dist = cargo-dist-version, sha256 pinned for 4 platforms and checked" || bad "install-dist.sh pins"
 else
   echo "SKIP  YAML checks (no ruby)"
 fi
