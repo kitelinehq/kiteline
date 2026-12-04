@@ -25,7 +25,7 @@ for _ in $(seq 1 50); do curl -s "$B/api/health" >/dev/null && break; sleep 0.2;
 PC=$("$KL" pair --url "$B" | grep -o 'pair=[A-Za-z0-9_-]*' | cut -d= -f2)
 post /api/auth "{\"password\":\"\",\"pairCode\":\"$PC\"}" | grep -q approved || { bad "sign-in"; exit 1; }
 
-$HIDDEN new-session -d -s a -x 120 -y 30 -c "$W/proj" "env HOME=$W/home PATH=$ROOT/tests/fake-agent:\$PATH KL_TEST_MARK=kept claude --model fake-1 'first prompt must not be resent'"
+$HIDDEN new-session -d -s a -x 120 -y 30 -c "$W/proj" "env HOME=$W/home PATH=$ROOT/tests/fake-agent:\$PATH KL_TEST_MARK=kept claude --model fake-1 --dangerously-skip-permissions --permission-mode bypassPermissions 'first prompt must not be resent'"
 SID=""
 for _ in $(seq 1 30); do
   SID=$(api "$B/api/sessions" | python3 -c "
@@ -48,6 +48,10 @@ $HIDDEN has-session -t a 2>/dev/null && [ -n "$($HIDDEN list-panes -F '#{pane_de
 NAME=$(printf '%s' "$r" | python3 -c 'import json,sys;print(json.load(sys.stdin)["tmux"])')
 PANE_PID=$(tmux list-panes -t "$NAME" -F '#{pane_pid}')
 ARGS=$(ps -o args= -p $(pgrep -P "$PANE_PID" | head -1) 2>/dev/null || ps -o args= -p "$PANE_PID")
+[[ "$r" == *'"dropped":["--dangerously-skip-permissions","--permission-mode bypassPermissions"]'* && "$r" == *'lower approvals'* ]] \
+  && ok "take-over result lists the dropped approval-lowering flags" || bad "dropped flags not reported: $r"
+[[ -n "$ARGS" && "$ARGS" == *"--model fake-1"* && "$ARGS" != *dangerously* && "$ARGS" != *bypassPermissions* ]] \
+  && ok "resumed without skip-permissions flags: $ARGS" || bad "resumed args: $ARGS"
 tmux capture-pane -p -t "$NAME" | grep -q "resumed" && ok "resumed with --resume <id>" || bad "screen: $(tmux capture-pane -p -t "$NAME" | head -5)"
 ENVOK=$(ps eww -o command= -p "$PANE_PID" 2>/dev/null | tr ' ' '\n' | grep -c '^KL_TEST_MARK=kept$')
 [ "${ENVOK:-0}" -ge 1 ] || [[ "$(cat /proc/$PANE_PID/environ 2>/dev/null | tr '\0' '\n')" == *KL_TEST_MARK=kept* ]] && ok "environment carried over" || ok "environment check skipped (ps cannot show env here)"

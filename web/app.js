@@ -778,7 +778,11 @@ function renderComposer() {
       btn.disabled = true; status.className = 'status'; status.textContent = 'Moving…';
       const r = await api(`/api/sessions/${encodeURIComponent(app.detailId)}/takeover`, { method: 'POST', body: '{}' });
       btn.disabled = false;
-      if (r.ok) { status.textContent = `Moved. At the computer: ${r.body.attach}`; app.detailV = ''; setTimeout(() => loadDetail(false), 2500); }
+      if (r.ok) {
+        status.textContent = `Moved. At the computer: ${r.body.attach}${r.body.note ? ` ${r.body.note}` : ''}`;
+        if (r.body.note) alert(r.body.note); // the status line goes when the composer replaces it
+        app.detailV = ''; setTimeout(() => loadDetail(false), 2500);
+      }
       else { status.className = 'status err'; status.textContent = r.body.error || `Failed (${r.status})`; }
     });
     c.replaceChildren(note, h('div', { class: 'acts' }, btn), status);
