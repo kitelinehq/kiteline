@@ -46,13 +46,16 @@ async fn env(setup: impl FnOnce(&mut kl_server::newsession::Launcher, &Path)) ->
     let row =
         json!({"type":"user","sessionId":"abc","cwd":cwd,"timestamp":"2026-11-05T10:00:00Z","message":{"role":"user","content":"hi"}});
     fs::write(project.join("abc.jsonl"), format!("{row}\n")).unwrap();
-    let mut app = App::new(paths.clone(), Config { history_days: 0, ..Config::default() });
+    let config = Config { history_days: 0, allowed_hosts: vec!["kl.test".into()], ..Config::default() };
+    let mut app = App::new(paths.clone(), config);
     {
         let a = Arc::get_mut(&mut app).unwrap();
         a.probe_processes = false;
         a.discovery.get_mut().unwrap().opencode_enabled = false;
         a.launcher.claude = None;
         a.launcher.codex = None;
+        a.launcher.helper = Some(PathBuf::from("/opt/kiteline/kl"));
+        a.launcher.shell = Some(PathBuf::from("/bin/zsh"));
         setup(&mut a.launcher, dir.path());
     }
     app.rescan();
@@ -67,8 +70,9 @@ async fn env(setup: impl FnOnce(&mut kl_server::newsession::Launcher, &Path)) ->
     Env { dir, app, home, cookie }
 }
 
+/// A phone on the LAN: it reaches the HTTPS listener (only loopback reaches the plain-HTTP one).
 fn svc(app: &Arc<App>) -> Router {
-    router(app.clone(), false).layer(MockConnectInfo("203.0.113.20:4000".parse::<SocketAddr>().unwrap()))
+    router(app.clone(), true).layer(MockConnectInfo("203.0.113.20:4000".parse::<SocketAddr>().unwrap()))
 }
 
 async fn call(r: &Router, req: Request<Body>) -> (StatusCode, axum::http::HeaderMap, Value) {
@@ -149,8 +153,10 @@ async fn folder_must_exist_and_stay_under_home() {
         (outside.to_str().unwrap(), 403, "folder_refused"),
         ("/", 403, "folder_refused"),
         ("~/does-not-exist", 404, "no_folder"),
+        ("/no/such/place", 403, "folder_refused"),
         ("proj", 400, "bad_folder"),
         ("", 400, "no_folder"),
+        ("  ", 400, "no_folder"),
     ] {
         let (s, b) = e.start(json!({"agent":"claude","folder":folder})).await;
         assert_eq!((s.as_u16(), b["code"].as_str()), (status, Some(code)), "{folder}: {b}");
@@ -184,23 +190,43 @@ async fn agent_not_installed_and_tmux_missing() {
     assert_eq!((s.as_u16(), b["code"].as_str()), (409, Some("no_tmux")), "{b}");
 }
 
-/// The pane command is the agent program alone: the first message never goes on the command line,
-/// and no permission flags are added. (tmux is a stand-in that records its arguments; the "agent" then
-/// "exits", so the start reports that clearly instead of waiting.)
+/// A stand-in tmux. `new-session` records its arguments (one per line) and a copy of the environment file,
+/// then deletes the file as the real helper would and prints a pane tty; `has-session` answers
+/// `alive` (0/1); `list-sessions` prints `sessions`; `kill-session` is logged.
+fn fake_tmux(dir: &Path, alive: bool, sessions: &[&str]) -> PathBuf {
+    let tmux = dir.join("bin/tmux");
+    fs::create_dir_all(tmux.parent().unwrap()).unwrap();
+    let d = dir.display();
+    script(
+        &tmux,
+        &format!(
+            r#"cmd=$2
+case "$cmd" in
+  new-session)
+    printf '%s\n' "$@" > '{d}/tmux-args'
+    echo x >> '{d}/launches'
+    prev=; for a in "$@"; do [ "$prev" = takeover-exec ] && {{ cp "$a" '{d}/env-copy'; ls -l "$a" > '{d}/env-mode'; rm -f "$a"; }}; prev=$a; done
+    echo /dev/ttys999;;
+  has-session) exit {alive};;
+  list-sessions) printf '{list}';;
+  kill-session) echo "$*" >> '{d}/killed';;
+  *) exit 1;;
+esac"#,
+            alive = if alive { 0 } else { 1 },
+            list = sessions.iter().map(|s| format!("{s}\\n")).collect::<String>()
+        ),
+    );
+    tmux
+}
+
+/// The pane command is Kiteline's helper, an environment file, the login shell and the agent program: the
+/// first message never goes on a command line, no permission flags are added, no environment variable is on
+/// it. (The "agent" then "exits", so the start says so instead of waiting.)
 #[tokio::test]
-async fn prompt_never_in_argv_and_no_flags() {
+async fn pane_command_has_no_prompt_no_flags_no_environment() {
     let e = env(|l, dir| {
         fake_agent(l, dir);
-        let log = dir.join("tmux-args");
-        let tmux = dir.join("bin/tmux");
-        script(
-            &tmux,
-            &format!(
-                "case \" $* \" in *' new-session '*) printf '%s\\n' \"$@\" > '{}'; echo /dev/ttys999;; *) exit 1;; esac",
-                log.display()
-            ),
-        );
-        l.tmux = Some(tmux);
+        l.tmux = Some(fake_tmux(dir, false, &[]));
     })
     .await;
     let secret = "PROMPT-MUST-NOT-BE-IN-ARGV";
@@ -212,11 +238,156 @@ async fn prompt_never_in_argv_and_no_flags() {
     assert!(!all.contains(secret), "{all}");
     assert!(!all.contains("--dangerously") && !all.contains("--permission-mode") && !all.contains("--yolo"), "{all}");
     let program = e.dir.path().join("bin/claude");
-    assert_eq!(args.last().map(PathBuf::from), Some(program), "the program is the last argument: {all}");
     let c = args.iter().position(|a| a == "-c").unwrap();
     assert_eq!(PathBuf::from(&args[c + 1]), e.home.join("proj").canonicalize().unwrap(), "starts in the folder");
+    let h = args.iter().position(|a| a == "/opt/kiteline/kl").expect("helper");
+    assert_eq!(args[h + 1], "takeover-exec");
+    assert!(args[h + 2].ends_with(".env") && Path::new(&args[h + 2]).starts_with(e.dir.path().join("data")), "{all}");
+    assert_eq!(
+        args[h + 3..].iter().map(String::as_str).collect::<Vec<_>>(),
+        ["--", "/bin/zsh", "-l", "-i", "-c", "exec \"$0\"", program.to_str().unwrap()],
+        "interactive login shell, then the program alone"
+    );
     assert!(args.iter().any(|a| a.starts_with("kl-new-claude-")), "a Kiteline-managed tmux session name");
-    assert!(args.iter().all(|a| !a.starts_with("CLAUDE_CODE_") && !a.starts_with("TMUX=")), "{all}");
+    assert!(args.iter().all(|a| !a.contains('=')), "no environment on the command line: {all}");
+    // The environment went through a private file, which is gone.
+    assert!(fs::read_to_string(e.dir.path().join("env-mode")).unwrap().starts_with("-rw-------"));
+    let envs = fs::read(e.dir.path().join("env-copy")).unwrap();
+    let envs: Vec<String> = envs.split(|b| *b == 0).map(|v| String::from_utf8_lossy(v).into_owned()).collect();
+    assert!(envs.iter().any(|v| v.starts_with("PATH=")), "{envs:?}");
+    assert!(envs.iter().all(|v| !v.starts_with("CLAUDE_CODE_") && !v.starts_with("TMUX=") && !v.starts_with("TERM=")), "{envs:?}");
+    assert!(!Path::new(&args[h + 2]).exists());
+    // Nothing is left running.
+    let killed = fs::read_to_string(e.dir.path().join("killed")).unwrap();
+    assert!(killed.contains("kill-session -t =kl-new-claude-"), "{killed}");
+}
+
+/// The start goes on after the phone's connection drops; if the agent never shows up its tmux session is
+/// closed; asking again with the same startId returns that result and starts nothing new.
+#[tokio::test]
+async fn start_survives_a_dropped_connection_and_start_ids_never_start_twice() {
+    let e = env(|l, dir| {
+        fake_agent(l, dir);
+        l.tmux = Some(fake_tmux(dir, true, &[]));
+        l.list_timeout = std::time::Duration::from_millis(1200);
+    })
+    .await;
+    let body = json!({"agent":"claude","folder":"~/proj","startId":"start-0000-0001"});
+    let r = svc(&e.app);
+    let req = post("/api/sessions", body.clone(), Some(&e.cookie));
+    let phone = tokio::spawn(async move { r.oneshot(req).await });
+    for _ in 0..50 {
+        if e.dir.path().join("launches").exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    phone.abort(); // the phone went away while the agent was starting
+    let killed = e.dir.path().join("killed");
+    for _ in 0..50 {
+        if killed.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        fs::read_to_string(&killed).unwrap_or_default().contains("kill-session -t =kl-new-claude-"),
+        "not listed → tmux session closed"
+    );
+    let (s, b) = e.start(body.clone()).await;
+    assert_eq!((s.as_u16(), b["code"].as_str()), (504, Some("not_listed")), "{b}");
+    assert!(b["error"].as_str().unwrap().contains("did not show up in the session list"), "{b}");
+    assert_eq!(fs::read_to_string(e.dir.path().join("launches")).unwrap(), "x\n", "one launch for one startId");
+    let (s, _, b) = call(&svc(&e.app), get("/api/starts/start-0000-0001", Some(&e.cookie))).await;
+    assert_eq!((s.as_u16(), b["code"].as_str()), (504, Some("not_listed")), "the outcome can be read back: {b}");
+    let (s, _, _) = call(&svc(&e.app), get("/api/starts/start-0000-0002", Some(&e.cookie))).await;
+    assert_eq!(s.as_u16(), 404);
+    let (s, _, _) = call(&svc(&e.app), get("/api/starts/start-0000-0001", None)).await;
+    assert_eq!(s.as_u16(), 401);
+    let (s, b) = e.start(json!({"agent":"claude","folder":"~/proj","startId":"bad id!"})).await;
+    assert_eq!((s.as_u16(), b["code"].as_str()), (400, Some("bad_request")), "{b}");
+}
+
+/// `kl new` interrupted (Ctrl-C) while the agent is starting: its tmux session is closed.
+#[tokio::test]
+async fn a_cancelled_start_closes_its_tmux_session() {
+    let e = env(|l, dir| {
+        fake_agent(l, dir);
+        l.tmux = Some(fake_tmux(dir, true, &[]));
+    })
+    .await;
+    let req = kl_server::newsession::Request {
+        agent: "claude".into(),
+        folder: e.home.join("proj"),
+        prompt: Some("never typed".into()),
+        start_id: None,
+    };
+    let rx = kl_server::newsession::begin(&e.app, req).await.unwrap();
+    for _ in 0..50 {
+        if e.dir.path().join("launches").exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    e.app.launcher.cancel();
+    let r = kl_server::newsession::until_finished(rx).await.unwrap_err();
+    assert_eq!(r.code, "cancelled");
+    let killed = fs::read_to_string(e.dir.path().join("killed")).unwrap();
+    assert!(killed.contains("kill-session -t =kl-new-claude-"), "{killed}");
+}
+
+#[tokio::test]
+async fn at_most_eight_kiteline_sessions_at_once() {
+    let names: Vec<String> = (0..8).map(|i| format!("kl-new-claude-00000{i}")).collect();
+    let mut list: Vec<&str> = names.iter().map(String::as_str).collect();
+    list.push("work"); // the person's own tmux sessions don't count
+    let e = env(move |l, dir| {
+        fake_agent(l, dir);
+        l.tmux = Some(fake_tmux(dir, false, &list));
+    })
+    .await;
+    let (s, b) = e.start(json!({"agent":"claude","folder":"~/proj"})).await;
+    assert_eq!((s.as_u16(), b["code"].as_str()), (429, Some("too_many")), "{b}");
+    assert!(b["error"].as_str().unwrap().starts_with("8 sessions started from Kiteline are still running (kl-new-claude-000000…)"), "{b}");
+    assert!(!e.dir.path().join("launches").exists());
+}
+
+/// Refused starts (folder probing) have their own, looser budget; when it is used up, every start waits.
+#[tokio::test]
+async fn refusals_are_rate_limited() {
+    let e = env(|l, dir| {
+        fake_agent(l, dir);
+        l.tmux = Some(fake_tmux(dir, false, &[]));
+    })
+    .await;
+    for i in 0..kl_server::newsession::MAX_REFUSALS_PER_MINUTE {
+        let folder = if i % 2 == 0 { format!("/probe/{i}") } else { "relative".into() };
+        let (s, _) = e.start(json!({"agent":"claude","folder":folder})).await;
+        assert_ne!(s.as_u16(), 429, "refusal {i}");
+    }
+    let (s, b) = e.start(json!({"agent":"claude","folder":"~/proj"})).await;
+    assert_eq!((s.as_u16(), b["code"].as_str()), (429, Some("rate_limited")), "{b}");
+    assert!(!e.dir.path().join("launches").exists());
+}
+
+/// The new routes sit behind the Host allow-list (DNS rebinding) like the rest of the API.
+#[tokio::test]
+async fn new_routes_check_the_host() {
+    let e = env(fake_agent).await;
+    let r = svc(&e.app);
+    let mut req = post("/api/sessions", json!({"agent":"claude","folder":"~/proj"}), Some(&e.cookie));
+    req.headers_mut().insert(header::HOST, "rebind.example".parse().unwrap());
+    let (s, _, _) = call(&r, req).await;
+    assert_eq!(s, StatusCode::MISDIRECTED_REQUEST);
+    let mut req = get("/api/folders", Some(&e.cookie));
+    req.headers_mut().insert(header::HOST, "rebind.example".parse().unwrap());
+    let (s, _, _) = call(&r, req).await;
+    assert_eq!(s, StatusCode::MISDIRECTED_REQUEST);
+    // http:// Origin on an https host is another origin.
+    let mut req = post("/api/sessions", json!({"agent":"claude","folder":"~/proj"}), Some(&e.cookie));
+    req.headers_mut().insert(header::ORIGIN, "http://kl.test".parse().unwrap());
+    let (s, _, _) = call(&r, req).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

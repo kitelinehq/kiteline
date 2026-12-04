@@ -489,27 +489,40 @@ fn new_session(
     folder: Option<std::path::PathBuf>,
     message: String,
 ) -> anyhow::Result<()> {
-    use kl_server::newsession::Agent;
+    use kl_server::newsession::{self, Agent};
     let app = kl_server::App::new(paths.clone(), config.clone());
     let agent = match agent {
         Some(a) => a,
         None => app.launcher.installed().first().map(|a| a.id().to_string()).unwrap_or_else(|| Agent::Claude.id().to_string()),
     };
     let folder = match folder {
-        Some(f) if f.is_absolute() || f.starts_with("~") => f,
+        Some(f) if f.starts_with("~") => paths.home.join(f.strip_prefix("~").unwrap_or(&f)),
+        Some(f) if f.is_absolute() => f,
         Some(f) => std::env::current_dir()?.join(f),
         None => std::env::current_dir()?,
     };
     let rt = tokio::runtime::Runtime::new()?;
-    let prompt = (!message.trim().is_empty()).then_some(message.as_str());
+    let prompt = (!message.trim().is_empty()).then_some(message);
+    let req = newsession::Request { agent, folder, prompt, start_id: None };
     let v = rt
-        .block_on(kl_server::newsession::start(app.clone(), &agent, &folder.to_string_lossy(), prompt))
+        .block_on(async {
+            let rx = newsession::begin(&app, req).await?;
+            tokio::select! {
+                r = newsession::until_finished(rx.clone()) => r,
+                // Ctrl-C while waiting for the agent closes its tmux session; once listed, the agent stays.
+                _ = tokio::signal::ctrl_c() => {
+                    app.launcher.cancel();
+                    newsession::until_listed(rx).await
+                }
+            }
+        })
         .map_err(|r| anyhow::anyhow!("{}", r.message))?;
     let name = app.session(v["id"].as_str().unwrap_or_default()).map(|s| s.harness.display_name()).unwrap_or("The agent");
     println!("{name} started in tmux session {} ({}).", v["tmux"].as_str().unwrap_or_default(), v["id"].as_str().unwrap_or_default());
     println!("Follow it here: {}", v["attach"].as_str().unwrap_or_default());
     match (v["prompt"]["status"].as_str(), v["prompt"]["error"].as_str()) {
         (Some("delivered"), _) => println!("First message delivered."),
+        (Some("pending"), _) => println!("First message not confirmed: check the session."),
         (Some(_), _) => println!("First message typed (not confirmed yet)."),
         (None, Some(e)) => eprintln!("The first message was not sent: {e}"),
         _ => {}

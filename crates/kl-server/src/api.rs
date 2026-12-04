@@ -275,25 +275,57 @@ pub async fn take_over(State(app): State<AppState>, Authed(me): Authed, Path(id)
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NewSessionBody {
     agent: String,
     folder: String,
     #[serde(default)]
     prompt: Option<String>,
+    /// Client id for this start: a repeat gets the earlier result, never a second agent.
+    #[serde(default)]
+    start_id: Option<String>,
 }
 
-/// Start an agent in a new tmux session (see `newsession`). 201 `{id, tmux, attach, prompt?}`.
+/// Start an agent in a new tmux session (see `newsession`). 201 `{id, tmux, attach, startId, prompt?}` as
+/// soon as the session is listed; `prompt` is `{status: "pending"}` until the first message went in (then
+/// a `start` event).
 pub async fn new_session(State(app): State<AppState>, Authed(me): Authed, Json(body): Json<NewSessionBody>) -> Response {
-    tracing::info!(device = %me.id, agent = %body.agent, "new session requested from phone");
-    match crate::newsession::start(app, &body.agent, &body.folder, body.prompt.as_deref()).await {
+    tracing::info!(device = %me.id, agent = ?body.agent, folder = ?body.folder, "new session requested from phone");
+    let res = match crate::newsession::folder_input(body.folder.trim(), &app.paths.home) {
+        Ok(folder) => {
+            let req = crate::newsession::Request { agent: body.agent, folder, prompt: body.prompt, start_id: body.start_id };
+            match crate::newsession::begin(&app, req).await {
+                Ok(rx) => crate::newsession::until_listed(rx).await,
+                Err(r) => Err(r),
+            }
+        }
+        Err(r) => {
+            app.launcher.note_refusal();
+            Err(r)
+        }
+    };
+    match res {
         Ok(v) => {
-            tracing::info!(device = %me.id, session = %v["id"].as_str().unwrap_or_default(), "new session started from phone");
+            tracing::info!(device = %me.id, session = ?v["id"], tmux = ?v["tmux"], "new session started from phone");
             (StatusCode::CREATED, Json(v)).into_response()
         }
         Err(r) => {
-            tracing::warn!(device = %me.id, code = r.code, "new session refused: {}", r.message);
+            tracing::warn!(device = %me.id, code = r.code, message = ?r.message, "new session refused");
             refused(r)
         }
+    }
+}
+
+/// How a start with this `startId` went (`kl` never starts anything here): 200 with the start's body
+/// (`prompt.status` is `pending` until the first message went in), its refusal, 202 while it is still
+/// starting, or 404 if this server doesn't know it (e.g. it restarted).
+pub async fn start_status(State(app): State<AppState>, Authed(_): Authed, Path(id): Path<String>) -> Response {
+    use crate::newsession::Progress;
+    match app.launcher.progress(&id) {
+        Some(Progress::Starting) => (StatusCode::ACCEPTED, Json(json!({ "startId": id, "starting": true }))).into_response(),
+        Some(Progress::Listed(v) | Progress::Finished(Ok(v))) => Json(v).into_response(),
+        Some(Progress::Finished(Err(r))) => refused(r),
+        None => err(StatusCode::NOT_FOUND, "no such start"),
     }
 }
 
@@ -301,9 +333,8 @@ pub async fn new_session(State(app): State<AppState>, Authed(me): Authed, Json(b
 pub async fn folders(State(app): State<AppState>, Authed(_): Authed) -> Response {
     let a2 = app.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let roots = crate::newsession::allowed_roots(&a2.paths.home, &a2.config);
         let sessions = a2.snapshot.read().unwrap().sessions.clone();
-        let folders = crate::newsession::recent_folders(&sessions, &a2.paths.home, &roots);
+        let folders = crate::newsession::recent_folders(&sessions, &a2.paths.home, &a2.launcher.roots);
         let agents: Vec<Value> =
             a2.launcher.installed().into_iter().map(|a| json!({ "id": a.id(), "name": a.harness().display_name() })).collect();
         json!({ "folders": folders, "agents": agents })
@@ -347,7 +378,8 @@ pub async fn decide(State(app): State<AppState>, Authed(me): Authed, Path(id): P
     }
 }
 
-/// Server-sent events: `sessions` (snapshot version) and `approvals` (approvals-list version) on change.
+/// Server-sent events: `sessions` (snapshot version) and `approvals` (approvals-list version) on change;
+/// `start` (`{startId, id, prompt}`) when the first message of a new session went in or failed.
 pub async fn events(State(app): State<AppState>, Authed(_): Authed) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let current = app.snapshot.read().unwrap().version.clone();
     let first = tokio_stream::iter([
@@ -358,5 +390,9 @@ pub async fn events(State(app): State<AppState>, Authed(_): Authed) -> Sse<impl 
         BroadcastStream::new(app.changes.subscribe()).filter_map(|v| v.ok()).map(|v| Ok(Event::default().event("sessions").data(v)));
     let approvals =
         BroadcastStream::new(app.hub.changes.subscribe()).filter_map(|v| v.ok()).map(|v| Ok(Event::default().event("approvals").data(v)));
-    Sse::new(first.chain(sessions.merge(approvals))).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("ping"))
+    let starts = BroadcastStream::new(app.launcher.events.subscribe())
+        .filter_map(|v| v.ok())
+        .map(|v| Ok(Event::default().event("start").data(v.to_string())));
+    Sse::new(first.chain(sessions.merge(approvals).merge(starts)))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("ping"))
 }

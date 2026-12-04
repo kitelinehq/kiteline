@@ -35,6 +35,7 @@ pub fn router(app: Arc<App>, https: bool) -> Router {
         .route("/api/auth/logout", post(api::sign_out))
         .route("/api/sessions", get(api::sessions).post(api::new_session))
         .route("/api/folders", get(api::folders))
+        .route("/api/starts/{id}", get(api::start_status))
         .route("/api/sessions/{id}", get(api::session_detail))
         .route("/api/sessions/{id}/send", post(api::send))
         .route("/api/sessions/{id}/screen", get(api::screen))
