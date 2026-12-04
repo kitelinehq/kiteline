@@ -92,7 +92,11 @@ function actions(c, b, files, keep) {
     const ta = c.msg = h('textarea', { id: 'cmsg', class: 'field', rows: 2, placeholder: 'What changed and why' });
     ta.value = (keep && c.draft) || '';
     ta.addEventListener('input', () => { c.draft = ta.value; });
-    const go = c.commitBtn = h('button', { class: 'btn', type: 'button', onclick: () => confirmStep(c, row, commitLabel(c), 'Commit', () => doCommit(c), [...c.pick]) });
+    // What the confirm step shows is exactly what is sent: the files and message as they were when it opened.
+    const go = c.commitBtn = h('button', { class: 'btn', type: 'button', onclick: () => {
+      const paths = [...c.pick], message = ta.value;
+      confirmStep(c, row, commitLabel(c), 'Commit', () => doCommit(c, paths, message), paths);
+    } });
     const row = h('div', { class: 'cacts' }, go);
     out.push(h('div', { class: 'head' }, 'Commit'), h('div', { class: 'cform' }, h('label', { class: 'vh', for: 'cmsg', text: 'Commit message' }), ta, row));
   }
@@ -149,9 +153,8 @@ function showOutcome(c, text, bad, output) {
   if (c.status && c.status.isConnected) c.status.focus({ preventScroll: false });
 }
 
-async function doCommit(c) {
-  const paths = [...c.pick];
-  const r = await api(`/api/sessions/${encodeURIComponent(c.id)}/commit`, { method: 'POST', body: JSON.stringify({ message: c.msg.value, paths, confirm: true }) });
+async function doCommit(c, paths, message) {
+  const r = await api(`/api/sessions/${encodeURIComponent(c.id)}/commit`, { method: 'POST', body: JSON.stringify({ message, paths, confirm: true }) });
   if (!here(c)) return;
   if (r.ok) {
     c.draft = '';

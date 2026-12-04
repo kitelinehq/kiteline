@@ -1307,14 +1307,20 @@ try {
 
     calls.reply.commit = () => json({ error: 'The commit did not go through (a hook may have stopped it).', code: 'commit_failed', output: 'pre-commit: lint failed in src/a.rs\n' }, 422);
     commitBtn().click();
+    // Changing the choice or the message while the confirm step is open does not change what it commits.
+    tick(2, true);
+    $('#cmsg').value = 'Something else'; $('#cmsg').dispatchEvent(new w.Event('input'));
     $$('.cconfirm button').find(b => b.textContent === 'Commit').click();
     await until(() => $('.cout'), 'hook output');
     assert.equal($('.cout').textContent, 'pre-commit: lint failed in src/a.rs\n');
     assert.match($('.cstatus .err').textContent, /did not go through/);
     const c1 = calls.find(c => c.p.endsWith('/commit')).body;
     assert.deepEqual(c1, { message: 'Fix the total', paths: ['src/a.rs', 'new.txt'], confirm: true });
-    assert.equal($('#cmsg').value, 'Fix the total', 'the message stays after a failure');
-    assert.deepEqual($$('.cpick').map(c => c.checked), [true, true, false], 'and so does the choice');
+    assert.deepEqual(c1.paths, ['src/a.rs', 'new.txt'], 'img.png, ticked while confirming, is not committed');
+    assert.equal($('#cmsg').value, 'Something else', 'the message stays after a failure');
+    assert.deepEqual($$('.cpick').map(c => c.checked), [true, true, true], 'and so does the choice');
+    tick(2, false);
+    $('#cmsg').value = 'Fix the total'; $('#cmsg').dispatchEvent(new w.Event('input'));
     assert.equal(doc.activeElement, $('.cstatus'), 'focus on the outcome');
 
     calls.reply.commit = () => { sum = summary({ mayCommit: true, ahead: 2, files: [FILES[2]] }); return json({ ok: true, commit: 'abc1234', subject: 'Fix the total', output: '' }); };
