@@ -88,6 +88,14 @@ F=$(api "$B/api/folders" | field folders)
 [[ "$F" == *'"label": "~/proj"'* ]] && ok "recent folders now offer ~/proj" || bad "folders: $F"
 grep -q 'new session started from phone' "$W/serve.log" && ok "start logged" || bad "no log line"
 
+# The same from the terminal: kl new.
+OUT=$(cd "$W/home/proj" && "$KL" new 'hello from kl new' 2>&1)
+[[ "$OUT" == *"Claude Code started in tmux session kl-new-claude-"* && "$OUT" == *"First message delivered."* ]] && ok "kl new: $(printf '%s' "$OUT" | head -1)" || bad "kl new: $OUT"
+grep -lq '"hello from kl new"' "$W"/home/.claude/projects/*/*.jsonl && ok "kl new: first message in the transcript" || bad "kl new transcript"
+OUT=$("$KL" new --folder "$W/outside" 2>&1) && bad "kl new outside home accepted: $OUT" || ok "kl new outside home refused: $OUT"
+if OUT=$("$KL" new --agent codex --folder "$W/home/proj" 2>&1); then bad "kl new codex started: $OUT"
+elif [[ "$OUT" == *"not installed"* ]]; then ok "kl new: agent not installed"; else bad "kl new codex: $OUT"; fi
+
 tmux kill-session -t "$NAME"; sleep 1.5
 c=$(code "/api/sessions/$ENC/send" '{"text":"gone","deliveryId":"new-e2e-0003"}')
 if [ "$c" = 409 ] || [ "$c" = 404 ]; then ok "agent gone → $c"; else bad "agent gone → $c"; fi

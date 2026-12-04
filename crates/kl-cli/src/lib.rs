@@ -68,6 +68,20 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Start Claude Code or Codex in a new tmux session (the phone sees it at once), optionally with a
+    /// first message. Same checks as New session on the phone.
+    New {
+        /// claude or codex (default: the first one installed).
+        #[arg(long, value_parser = ["claude", "codex"])]
+        agent: Option<String>,
+        /// Folder to start in (default: the current folder). Must be inside your home folder or a
+        /// `new_session_roots` folder.
+        #[arg(long)]
+        folder: Option<std::path::PathBuf>,
+        /// First message, typed in once the agent is ready (never put on its command line).
+        #[arg(trailing_var_arg = true)]
+        message: Vec<String>,
+    },
     /// Is the server running?
     Status,
     /// Check the setup and explain any problem.
@@ -200,6 +214,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Sessions { all, json } => {
             let (paths, config) = load()?;
             print_sessions(&paths, &config, all, json)
+        }
+        Cmd::New { agent, folder, message } => {
+            let (paths, config) = load()?;
+            new_session(&paths, &config, agent, folder, message.join(" "))
         }
         Cmd::Status => status(),
         Cmd::Doctor => {
@@ -459,6 +477,42 @@ fn devices(action: DeviceCmd) -> anyhow::Result<()> {
             anyhow::ensure!(n > 0, "no device with id {id}");
             println!("Removed {n} device(s).");
         }
+    }
+    Ok(())
+}
+
+/// `kl new`: the phone's New session, from this terminal.
+fn new_session(
+    paths: &Paths,
+    config: &Config,
+    agent: Option<String>,
+    folder: Option<std::path::PathBuf>,
+    message: String,
+) -> anyhow::Result<()> {
+    use kl_server::newsession::Agent;
+    let app = kl_server::App::new(paths.clone(), config.clone());
+    let agent = match agent {
+        Some(a) => a,
+        None => app.launcher.installed().first().map(|a| a.id().to_string()).unwrap_or_else(|| Agent::Claude.id().to_string()),
+    };
+    let folder = match folder {
+        Some(f) if f.is_absolute() || f.starts_with("~") => f,
+        Some(f) => std::env::current_dir()?.join(f),
+        None => std::env::current_dir()?,
+    };
+    let rt = tokio::runtime::Runtime::new()?;
+    let prompt = (!message.trim().is_empty()).then_some(message.as_str());
+    let v = rt
+        .block_on(kl_server::newsession::start(app.clone(), &agent, &folder.to_string_lossy(), prompt))
+        .map_err(|r| anyhow::anyhow!("{}", r.message))?;
+    let name = app.session(v["id"].as_str().unwrap_or_default()).map(|s| s.harness.display_name()).unwrap_or("The agent");
+    println!("{name} started in tmux session {} ({}).", v["tmux"].as_str().unwrap_or_default(), v["id"].as_str().unwrap_or_default());
+    println!("Follow it here: {}", v["attach"].as_str().unwrap_or_default());
+    match (v["prompt"]["status"].as_str(), v["prompt"]["error"].as_str()) {
+        (Some("delivered"), _) => println!("First message delivered."),
+        (Some(_), _) => println!("First message typed (not confirmed yet)."),
+        (None, Some(e)) => eprintln!("The first message was not sent: {e}"),
+        _ => {}
     }
     Ok(())
 }
