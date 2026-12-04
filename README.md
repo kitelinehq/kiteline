@@ -8,6 +8,18 @@ on your phone, live. One small Rust binary; nothing to install on the agents' si
 > (working / waiting on you / open) and the conversation. Sending messages, approving tool calls
 > and notifications come in phase 2. Not yet released.
 
+## Install
+
+```sh
+curl -fsSL https://kiteline.dev/install | sh
+```
+
+macOS or Linux, x86_64 or arm64. The script checks the download against the release checksums and puts `kl`
+and `kiteline` in `~/.local/bin` (or `KITELINE_INSTALL_DIR`); it never uses sudo and never edits your shell
+profile. Run it again to upgrade, then `kl install` to restart the background service on the new version.
+Homebrew (`kiteline.rb`), `.deb` and `.rpm` packages are attached to each release. See
+[docs/release.md](docs/release.md).
+
 ## Quick start
 
 ```sh
@@ -142,6 +154,8 @@ cargo test --workspace                       # unit + API tests
 tests/smoke.sh                               # real binary over HTTP (auth, SSE, TLS, shutdown)
 (cd web/test && npm install && node ui.test.js)   # phone UI end to end (jsdom)
 ```
+
+Contributing: [CONTRIBUTING.md](CONTRIBUTING.md). Releases and rollback: [docs/release.md](docs/release.md).
 
 Crates: `kl-core` (types, paths, config), `kl-parsers` (transcripts), `kl-platform` (processes,
 live state), `kl-server` (HTTP, auth, web app), `kl-cli` (the `kl` / `kiteline` binaries).
