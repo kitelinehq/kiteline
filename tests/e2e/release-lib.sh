@@ -31,8 +31,8 @@ make_release() {
   (cd "$dir" && for f in kiteline-*.tar.gz; do printf '%s *%s\n' "$(sha256_of "$f")" "$f"; done > sha256.sum)
 }
 
-# make_old_binary SRC DST: a copy of SRC that reports an older version (same-length version string patched
-# in place; re-signed ad hoc on macOS, which Apple silicon requires). Prints the old version.
+# make_old_binary SRC DST: a copy of SRC that reports an older version (its kl_core version record
+# `KITELINE_VERSION=<v>;` patched in place with a same-length older version; re-signed ad hoc on macOS, which Apple silicon requires). Prints the old version.
 make_old_binary() {
   local src=$1 dst=$2 cur old
   cur=$("$src" --version | awk '{print $2}')
@@ -45,10 +45,13 @@ print(old)' "$cur")
   python3 -c '
 import sys
 src, dst, cur, old = sys.argv[1:]
+rec = lambda v: f"KITELINE_VERSION={v};".encode()   # kl_core::VERSION_RECORD; VERSION is a slice of it
 b = open(src, "rb").read()
-n = b.count(cur.encode())
-assert n > 0, "version string not found"
-open(dst, "wb").write(b.replace(cur.encode(), old.encode()))' "$src" "$dst" "$cur" "$old"
+n = b.count(rec(cur))
+assert n > 0, "version record not found"
+b = b.replace(rec(cur), rec(old))
+assert b.count(rec(old)) == n
+open(dst, "wb").write(b)' "$src" "$dst" "$cur" "$old"
   chmod 755 "$dst"
   if [ "$(uname -s)" = Darwin ]; then codesign -f -s - "$dst" >/dev/null 2>&1 || true; fi
   echo "$old"

@@ -165,6 +165,12 @@ fn notifications(r: &mut Report, paths: &Paths) {
     }
 }
 
+/// After `brew upgrade`, a package upgrade or the installer, the background service keeps running the
+/// version `kl install` copied until `kl install` runs again; say so when it differs from this `kl`.
+fn service_version_mismatch(running: &str, cli: &str) -> Option<String> {
+    (running != cli).then(|| format!("the server on this port runs version {running}, but this kl is {cli}"))
+}
+
 pub fn run(paths: &Paths, config: &Config) -> bool {
     let mut r = Report { ok: true };
     println!("Kiteline {} doctor\n", kl_core::VERSION);
@@ -198,7 +204,10 @@ pub fn run(paths: &Paths, config: &Config) -> bool {
     println!("\nServer");
     let port = crate::client::Runtime::read(paths).map(|r| r.port).unwrap_or(config.port);
     match crate::client::health(port) {
-        Ok(v) => r.pass(&format!("running on 127.0.0.1:{port} (version {v})")),
+        Ok(v) => match service_version_mismatch(&v, kl_core::VERSION) {
+            None => r.pass(&format!("running on 127.0.0.1:{port} (version {v})")),
+            Some(what) => r.warn(&what, "kl install   (restarts the background service on this version)"),
+        },
         Err(e) => r.warn(&format!("not running on port {port} ({e})"), "kl serve   (foreground)   or   kl install   (background)"),
     }
     if crate::service::installed(paths) {
@@ -255,4 +264,16 @@ pub fn run(paths: &Paths, config: &Config) -> bool {
 
     println!("\n{}", if r.ok { "No problems found." } else { "Fix the ✗ items above, then run `kl doctor` again." });
     r.ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::service_version_mismatch;
+
+    #[test]
+    fn service_version_mismatch_only_when_versions_differ() {
+        assert_eq!(service_version_mismatch("0.1.0", "0.1.0"), None);
+        let m = service_version_mismatch("0.1.0", "0.2.0").unwrap();
+        assert!(m.contains("runs version 0.1.0") && m.contains("this kl is 0.2.0"), "{m}");
+    }
 }

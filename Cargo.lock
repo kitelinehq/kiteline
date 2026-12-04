@@ -1133,7 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "kiteline"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1155,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "kl-core"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1168,7 +1168,7 @@ dependencies = [
 
 [[package]]
 name = "kl-parsers"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "kl-core",
@@ -1180,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "kl-platform"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1196,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "kl-server"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
