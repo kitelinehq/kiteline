@@ -51,8 +51,9 @@ kl devices allow-commit <id>   # this phone may commit and push
 kl devices deny-commit <id>    # not any more
 ```
 
-The phone cannot turn this on for itself (it shows the command instead); it can turn it off in Settings →
-**May commit and push**. Revoking a phone removes it too. For an allowed phone:
+`<id>` is the full id or a prefix of at least 4 characters that matches one phone, and the phone must be
+approved. The phone cannot turn this on for itself (it shows the command instead); it can turn it off in
+Settings → **May commit and push**. Revoking a phone removes it too. For an allowed phone:
 
 - New files start unticked; changed files start ticked. Choose the files, write a message and tap **Commit**. The
   confirm step lists the files by name. Only the chosen files are committed; anything else, staged or not, stays
@@ -63,20 +64,26 @@ The phone cannot turn this on for itself (it shows the command instead); it can 
   never forces. It refuses, and tells you to push from the computer, when HEAD is detached, the branch has no
   upstream, its upstream has another name, or `branch.<name>.pushRemote` / `remote.pushDefault` points to another
   remote.
-- If git takes too long it is stopped (3 minutes for a commit or push, hooks included). If it left
-  `.git/index.lock` behind, the message says so; Kiteline does not delete it, because another git may still be
-  running. Delete it on the computer once you are sure.
+- If git takes too long it is stopped (3 minutes for a commit or push, hooks included): first asked to stop, so
+  it removes its lock file and the new files are unstaged again, and killed if still running 2 seconds later. If a
+  `.git/index.lock` is still left behind, the message says so; Kiteline does not delete it, because another git
+  may still be running. Delete it on the computer once you are sure. If the commit itself was made before a hook
+  was stopped (a slow post-commit hook), the message says the commit was made.
 
-A commit or push runs git with your own git config and with the login variables of the agent's terminal:
-among them `PATH`, `HOME`, `SSH_AUTH_SOCK` (your SSH agent), `GIT_ASKPASS`, `GIT_SSH_COMMAND`, the author
-variables, the proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`) and the certificate variables
-(`SSL_CERT_FILE`, `SSL_CERT_DIR`). Variables that would point git at another repository, index or config are
-dropped. Once the agent has stopped, git gets these variables from Kiteline's server instead; when that runs as
-the background service it may lack your SSH agent or proxy, so a push can fail then. Push from the computer in
-that case.
+A commit or push runs git with your own git config and with only these variables from the login environment of
+the agent's terminal: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TERM`,
+`SSH_AUTH_SOCK`, `SSH_AGENT_PID`, `SSH_ASKPASS`, `GPG_AGENT_INFO`, `GPG_TTY`, `GNUPGHOME`, `XDG_CONFIG_HOME`,
+`XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `GH_CONFIG_DIR`, `GIT_ASKPASS`,
+`GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_SSH_VARIANT`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`,
+`GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`, `HTTPS_PROXY`, `HTTP_PROXY`,
+`NO_PROXY` (also lower-case), `SSL_CERT_FILE` and `SSL_CERT_DIR`. Anything else, such as variables that would point
+git at another repository, index or config, is dropped. Once the agent has stopped, git gets these variables from
+Kiteline's server instead; when that runs as the background service it may lack your SSH agent or proxy, so a
+push can fail then. Push from the computer in that case.
 
 Just looking at changes never runs anything the repository's config asks for: no external diff tools, text
-conversions, clean/smudge filters (also not a submodule's), fsmonitor or pager, and no network: a partial
-clone's missing files are not downloaded, and no ssh command or credential helper runs. Paths from the phone must
+conversions, clean/smudge filters (also not a submodule's), fsmonitor or pager. A partial clone's missing files
+are not downloaded: reads allow no git transport at all (even one the repository's config allows), so no ssh
+command, transport helper or credential helper runs. Paths from the phone must
 be inside the repository: `..`, absolute paths, paths through a symbolic link and paths with control characters
 are refused.
