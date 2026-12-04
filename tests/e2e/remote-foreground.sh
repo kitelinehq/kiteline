@@ -32,7 +32,7 @@ post /api/auth "{\"password\":\"\",\"pairCode\":\"$PC\"}" | grep -q approved && 
 # No job control in `sh -c`: the agent and the "ssh" share the pane's foreground process group.
 $T kill-server 2>/dev/null
 $T new-session -d -s a -x 120 -y 30 -c "$W/proj" \
-  "sh -c 'env HOME=$W/home node $ROOT/tests/fake-agent/claude < \$(tty) & echo \$! > $W/agent.pid; $W/bin/ssh 600; wait'"
+  "sh -c 't=\$(tty); env HOME=$W/home node $ROOT/tests/fake-agent/claude < \$t 2>>$W/pane.err & echo \$! > $W/agent.pid; $W/bin/ssh 600 2>>$W/pane.err; wait'"
 SID=""
 for _ in $(seq 1 30); do
   SID=$(api "$B/api/sessions" | python3 -c "
@@ -41,7 +41,7 @@ for s in json.load(sys.stdin)['sessions']:
     if s['liveState']!='history': print(s['id']); break")
   [ -n "$SID" ] && break; sleep 0.5
 done
-diag(){ echo "--- sessions:"; api "$B/api/sessions" | head -c 3000; echo; echo "--- serve.log:"; tail -40 "$W/serve.log"; echo "--- processes:"; ps -eo pid,ppid,pgid,tpgid,tty,stat,args | grep -E "fake-agent|bin/ssh|bin/claude|tmux" | grep -v grep; echo "--- pane:"; $T capture-pane -p -t a 2>/dev/null | tail -15; }
+diag(){ echo "--- sessions:"; api "$B/api/sessions" | head -c 3000; echo; echo "--- serve.log:"; tail -40 "$W/serve.log"; echo "--- processes:"; ps -eo pid,ppid,pgid,tpgid,tty,stat,args | grep -E "fake-agent|bin/ssh|bin/claude|tmux" | grep -v grep; echo "--- pane:"; $T capture-pane -p -t a 2>/dev/null | tail -15; echo "--- pane errors:"; cat "$W/pane.err" 2>/dev/null; echo "--- fake ssh:"; ls -l "$W/bin/ssh"; ("$W/bin/ssh" 0.1; echo "exit $?") 2>&1 | head -3; }
 [ -n "$SID" ] && ok "fake agent listed as live ($SID)" || { bad "not listed"; diag; exit 1; }
 ENC=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" "$SID")
 TR=$(ls "$W"/home/.claude/projects/*/"${SID#claude:}".jsonl 2>/dev/null)
