@@ -1,0 +1,158 @@
+# Install tests of the real release assets, every format, on real machines:
+#   assets    - the 4 archives, sha256.sum and *.sha256, archive contents, binary types, the formula and
+#               install.sh from the archives (tests/packaging/assets.sh)
+#   deb       - Ubuntu x86_64 and arm64: apt/dpkg install, upgrade over an older package, remove, purge
+#   rpm       - Fedora (container) x86_64 and arm64: dnf/rpm, the same    (tests/packaging/linux-pkg.sh)
+#   homebrew  - macos-15 (Apple silicon) and macos-15-intel: local tap, brew install, test, kl doctor,
+#               upgrade from an older formula, uninstall, nothing left   (tests/packaging/brew.sh)
+# The older packages / formula to upgrade from are the same archives with the version string replaced
+# (tests/packaging/make-old-release.sh), packaged with the same pinned nfpm.
+# Runs inside every Release run (release-packages.yml, before anything is published), or by hand on the
+# artifacts of an earlier Release run: Actions > package-tests > Run workflow > run_id.
+name: package-tests
+
+on:
+  workflow_call:
+    inputs:
+      run_id:
+        type: string
+        default: ''
+      skip_macos:
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "ID of the Release run (dry run or tag) whose artifacts to test"
+        required: true
+        type: string
+      skip_macos:
+        description: "Skip the Homebrew jobs (macOS)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: package-tests-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+
+jobs:
+  assets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      old_version: ${{ steps.old.outputs.old_version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Fetch the release assets
+        uses: actions/download-artifact@v8
+        with:
+          pattern: artifacts-*
+          path: assets/
+          merge-multiple: true
+          run-id: ${{ inputs.run_id || github.run_id }}
+          github-token: ${{ inputs.run_id != '' && github.token || '' }}
+      - id: v
+        run: echo "version=$(jq -r '.releases[0].app_version' assets/plan-dist-manifest.json)" >> "$GITHUB_OUTPUT"
+      - name: Check the assets
+        run: tests/packaging/assets.sh assets "${{ steps.v.outputs.version }}" "$GITHUB_REPOSITORY"
+      - name: Older .deb/.rpm to upgrade from (pinned nfpm)
+        id: old
+        run: |
+          nfpm=$(packaging/install-nfpm.sh "$RUNNER_TEMP/nfpm")
+          old=$(tests/packaging/make-old-release.sh assets old-archives "${{ steps.v.outputs.version }}")
+          NFPM=$nfpm packaging/build-packages.sh old-archives old-packages "$old" "v$old" "$GITHUB_REPOSITORY"
+          echo "old_version=$old" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          # not "artifacts-*": never attached to a release
+          name: test-old-packages
+          path: |
+            old-packages/*.deb
+            old-packages/*.rpm
+          retention-days: 3
+
+  deb:
+    needs: assets
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: artifacts-release-packages
+          path: assets/
+          merge-multiple: true
+          run-id: ${{ inputs.run_id || github.run_id }}
+          github-token: ${{ inputs.run_id != '' && github.token || '' }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: test-old-packages
+          path: old/
+      - name: apt/dpkg install, upgrade, remove, purge
+        run: tests/packaging/linux-pkg.sh deb assets "${{ needs.assets.outputs.version }}" old "${{ needs.assets.outputs.old_version }}"
+
+  rpm:
+    needs: assets
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    container: fedora:latest
+    timeout-minutes: 15
+    steps:
+      - name: Tools
+        run: dnf install -y -q --setopt=install_weak_deps=False tar gzip gawk && cat /etc/fedora-release && uname -m
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: artifacts-release-packages
+          path: assets/
+          merge-multiple: true
+          run-id: ${{ inputs.run_id || github.run_id }}
+          github-token: ${{ inputs.run_id != '' && github.token || '' }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: test-old-packages
+          path: old/
+      - name: dnf/rpm install, upgrade, remove
+        run: tests/packaging/linux-pkg.sh rpm assets "${{ needs.assets.outputs.version }}" old "${{ needs.assets.outputs.old_version }}"
+
+  homebrew:
+    if: ${{ !inputs.skip_macos }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-15: Apple silicon (/opt/homebrew). macos-15-intel: Intel (/usr/local).
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Fetch the release assets
+        uses: actions/download-artifact@v8
+        with:
+          pattern: artifacts-*
+          path: assets/
+          merge-multiple: true
+          run-id: ${{ inputs.run_id || github.run_id }}
+          github-token: ${{ inputs.run_id != '' && github.token || '' }}
+      - name: brew install, test, doctor, upgrade, uninstall
+        run: tests/packaging/brew.sh assets "$(jq -r '.releases[0].app_version' assets/plan-dist-manifest.json)"

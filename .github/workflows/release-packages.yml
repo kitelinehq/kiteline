@@ -1,6 +1,9 @@
 # Release extras built from the cargo-dist archives: install.sh (pointed at this repo), the Homebrew formula
 # (kiteline.rb) and .deb/.rpm for x86_64 and arm64 Linux. Called by release.yml (dist-workspace.toml:
-# global-artifacts-jobs); the uploaded "artifacts-*" files are attached to the GitHub Release by its host job.
+# global-artifacts-jobs) after the archives and sha256.sum are built; the uploaded "artifacts-*" files are
+# attached to the GitHub Release by its host job, which only runs when every job here passed, so a failing
+# install test (package-tests.yml) stops the release. On a dry run (release.yml by workflow_dispatch with
+# draft_release) the assets also go to a throwaway DRAFT release.
 name: release-packages
 
 on:
@@ -12,6 +15,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   packages:
@@ -30,17 +34,7 @@ jobs:
           path: dist-archives/
           merge-multiple: true
       - name: Install nfpm (pinned release, checksum verified)
-        env:
-          NFPM_VERSION: 2.41.1
-          # sha256 of nfpm_2.41.1_Linux_x86_64.tar.gz, from that release's checksums.txt
-          NFPM_SHA256: b3cf95aa6dabed836d09ad7f0c190a13c74c5b1304db60846f0f702ee407f430
-        run: |
-          f="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
-          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/$f" "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/$f"
-          echo "$NFPM_SHA256  $RUNNER_TEMP/$f" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/nfpm" && tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP/nfpm" nfpm
-          echo "$RUNNER_TEMP/nfpm" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/nfpm/nfpm" --version
+        run: echo "$(dirname "$(packaging/install-nfpm.sh "$RUNNER_TEMP/nfpm")")" >> "$GITHUB_PATH"
       - name: Build install.sh, Homebrew formula, .deb and .rpm
         run: |
           version=$(jq -r '.releases[0].app_version' <<<"$PLAN")
@@ -54,13 +48,56 @@ jobs:
           dpkg-deb --info packages/kiteline_*_amd64.deb
           dpkg-deb --contents packages/kiteline_*_amd64.deb | grep -E '/usr/bin/kl$'
           command -v rpm || { sudo apt-get update -qq && sudo apt-get install -y -qq rpm; }
-          rpm -qpl packages/kiteline-*.x86_64.rpm | grep -x /usr/bin/kl
-          sudo dpkg -i packages/kiteline_*_amd64.deb
-          /usr/bin/kl --version
-          sudo dpkg -r kiteline
+          rpm -qpil packages/kiteline-*.x86_64.rpm | grep -x /usr/bin/kl
           sh -n packages/install.sh
           ruby -c packages/kiteline.rb
       - uses: actions/upload-artifact@v7
         with:
           name: artifacts-release-packages
           path: packages/*
+
+  # Install / upgrade / remove tests of every format, from the assets built above.
+  tests:
+    needs: packages
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/package-tests.yml
+
+  # Dry run only: upload every asset to a DRAFT release named <tag>-draft.<run id> (a draft creates no tag
+  # and is not public), download them back and check them against sha256.sum. Delete it afterwards.
+  draft-release:
+    needs: [packages, tests]
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.draft_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PLAN: ${{ inputs.plan }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: artifacts-*
+          path: artifacts/
+          merge-multiple: true
+      - name: Create the draft release
+        run: |
+          rm -f artifacts/*-dist-manifest.json
+          tag="$(jq -r '.announcement_tag' <<<"$PLAN")-draft.${GITHUB_RUN_ID}"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          gh release create "$tag" --draft --target "$GITHUB_SHA" --title "$tag (dry run, do not publish)" \
+            --notes "Dry run of the release pipeline from $GITHUB_SHA. Delete this draft." artifacts/*
+      - name: Download the draft's assets and verify them
+        run: |
+          gh release view "$TAG" --json isDraft,assets --jq '"draft: \(.isDraft), \(.assets | length) assets"'
+          [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]
+          gh release download "$TAG" -D downloaded
+          (cd artifacts && ls | sort) > want.txt; (cd downloaded && ls | sort) > got.txt
+          diff want.txt got.txt
+          (cd downloaded && sha256sum -c --strict sha256.sum && for f in *.sha256; do sha256sum -c --strict "$f"; done)
+          for f in artifacts/*; do cmp "$f" "downloaded/$(basename "$f")"; done
+          if gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then echo "::error::tag $TAG exists"; exit 1; fi
+          echo "draft $TAG: every asset uploaded and verified; no tag created"
