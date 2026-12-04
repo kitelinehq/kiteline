@@ -125,7 +125,7 @@ if command -v ruby >/dev/null 2>&1; then
     t = j["tests"]; dr = j["draft-release"]; run = dr["steps"].map { |s| s["run"].to_s }.join("\n")
     ok = t["uses"] == "./.github/workflows/package-tests.yml" && t["needs"] == "packages" &&
       dr["if"] == "github.event_name == \x27workflow_dispatch\x27 && github.event.inputs.draft_release == \x27true\x27" &&
-      dr["needs"].include?("tests") && dr["permissions"] == { "contents" => "write" } &&
+      dr["needs"] == "packages" && dr["permissions"] == { "contents" => "write" } &&
       run =~ /gh release create "\$tag" --draft / && run !~ /--draft=false|gh release edit|git push|git tag|--prerelease/ &&
       run.include?("sha256sum -c --strict sha256.sum") && run.include?("git/ref/tags/")
     exit(ok ? 0 : 1)' \

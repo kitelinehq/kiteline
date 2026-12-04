@@ -64,10 +64,10 @@ jobs:
       actions: read
     uses: ./.github/workflows/package-tests.yml
 
-  # Dry run only: upload every asset to a DRAFT release named <tag>-draft.<run id> (a draft creates no tag
+  # Dry run only (in parallel with the tests): upload every asset to a DRAFT release named <tag>-draft.<run id> (a draft creates no tag
   # and is not public), download them back and check them against sha256.sum. Delete it afterwards.
   draft-release:
-    needs: [packages, tests]
+    needs: packages
     if: github.event_name == 'workflow_dispatch' && github.event.inputs.draft_release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
