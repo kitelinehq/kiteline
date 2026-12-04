@@ -6,8 +6,8 @@ Thanks for helping. Kiteline is a small Rust workspace (`kl` / `kiteline` binari
 ## Ground rules
 
 - Be kind; see the [Code of Conduct](CODE_OF_CONDUCT.md). Report conduct problems to conduct@kiteline.dev.
-- **Security issues: do not open a public issue.** Email security@kiteline.dev with steps to reproduce; we
-  answer within a few days and credit you in the release notes if you want.
+- **Security issues: do not open a public issue.** Report them privately as described in
+  [SECURITY.md](SECURITY.md) (GitHub private vulnerability reporting or security@kiteline.dev).
 - Open an issue before a large change (new adapter, new command, protocol change) so we can agree on the
   shape first. Small fixes can go straight to a pull request.
 - By contributing you agree your work is licensed under Apache-2.0 (see `LICENSE`).
