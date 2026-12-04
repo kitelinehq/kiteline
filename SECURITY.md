@@ -29,12 +29,12 @@ to fix the problem before you talk about it publicly.
 
 ## What we will do
 
-- **Acknowledge** your report within **72 hours**.
-- Within **14 days**, send you either a fix or a plan: our assessment, the fix we intend, and a target date.
+- We aim to **acknowledge** your report within **72 hours**.
+- We aim to share a fix or a plan (our assessment, the fix we intend, and a target date) within **14 days**.
 - Keep you updated until it is fixed, publish a GitHub security advisory with the release that fixes it, and credit
   you there and in the release notes if you want to be credited.
 
-Kiteline is a small open-source project. There is no bug bounty.
+Kiteline is a small open-source project, so these are targets, not guarantees. There is no bug bounty.
 
 ## Supported versions
 

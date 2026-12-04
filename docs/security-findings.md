@@ -2,23 +2,24 @@
 
 Two sources, checked against the code of the v0.1 branch:
 
-- **Shed** — the security observations from our reverse-engineering of Shed, the app Kiteline replaces.
-- **Review** — the security items of the independent design review (critical, high, medium).
+- **Common weaknesses** — weaknesses that are common in this class of tool (a daemon that lets a phone drive
+  coding agents on a computer), each mapped to how Kiteline handles it.
+- **Review** — the security items of our internal design review (critical, high, medium).
 
 Status: **done** (in the code, with a test), **partial**, **missing**, or **n/a** (the feature does not exist in
 Kiteline). The threat model is in [threat-model.md](threat-model.md).
 
-## Shed's findings
+## Common weaknesses in this class of tool
 
-| # | Finding in Shed | Kiteline status | Evidence | Planned fix | Test |
+| # | Weakness | Kiteline status | Evidence | Planned fix | Test |
 | --- | --- | --- | --- | --- | --- |
-| S1 | New Claude windows always get `--allow-dangerously-skip-permissions`, so any approved device can switch a session to skip mode. | **done** | Kiteline never starts agents with lowering flags. Take-over (the only place it restarts one) drops `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`, `--settings`, lowering `--permission-mode`, Codex `--yolo`, `-a never`, `-s danger-full-access`, `-c` approval/sandbox overrides, and tells the phone: `crates/kl-server/src/takeover.rs:51`, `takeover.rs:83`, `web/app.js:782` | — | `takeover.rs` `lowering_flags_are_dropped_and_reported` (25 cases); `tests/e2e/takeover.sh` |
-| S2 | Phone commits use `git commit --no-verify`, skipping pre-commit hooks. | **n/a** | Kiteline has no git/commit feature (no `commit` or `--no-verify` anywhere in `crates/` or `web/`). | When git actions are added: never `--no-verify`. | — |
-| S3 | `checkOrigin` accepts a missing `Origin`; CSRF defence rests on `SameSite=Strict` only. | **done** | Every non-GET/HEAD request needs an `Origin` equal to the host; missing/`null`/foreign → 403: `crates/kl-server/src/security.rs:100`, `security.rs:77`. Cookies also `SameSite=Strict`: `crates/kl-server/src/api.rs:37`. | — | `security.rs` `writes_need_a_matching_origin`, `origin_authority_only_accepts_serialized_http_origins`; `tests/api.rs` `strict_origin_on_every_state_changing_route`; `tests/smoke.sh` |
-| S4 | Login terminals accept arbitrary text while `node` (a broad match) is foreground. | **done** | No login-terminal feature. Text is typed only when the exact agent process `(pid, start)` is the terminal's foreground and the input line is empty: `crates/kl-server/src/send.rs:67`, `send.rs:164`; re-checked before Return on tmux/iTerm2: `send.rs:159`. | — | `send.rs` `history_sessions_are_refused`; `tests/e2e/fake-send.sh` (desk typing → 409, agent gone → 409) |
-| S5 | The quick-tunnel URL is the only secret-ish barrier before password + approval. | **done** | The URL is not treated as a secret: sign-in needs the password or a single-use 10-minute pairing code, and a password-only device stays pending until `kl devices approve`: `crates/kl-server/src/auth.rs:348`, `auth.rs:208`. Rate limit `auth.rs:442`. | — | `auth.rs` `sign_in_pending_then_cli_approve`, `pair_code_approves_once`, `rate_limit_per_ip`; `tests/api.rs` `full_pairing_and_session_flow`, `rate_limit_kicks_in` |
-| S6 | `agent.json` bearer key is readable by any local process of the user; `/api/agent/*` is a local capability. | **done** | No local bearer key and no local-only HTTP API. The hook path is a `0600` socket that can only report events, never decide: `crates/kl-server/src/hooks.rs:291`, `hooks.rs:324`; decisions only via `Authed`: `crates/kl-server/src/api.rs:283`. | — | `hooks.rs` `first_answer_wins`, `desk_answer_withdraws_only_matching_card`; `tests/smoke.sh` (kl hook → socket → phone answer; no-Origin answer refused) |
-| S7 | Master token file in the repo root (`.laya-token`), outside the data folder. | **done** | No master token. All state is in the data folder (`0700`), files written `0600`: `crates/kl-core/src/paths.rs:36`, `crates/kl-core/src/store.rs:26`. | — | `paths.rs` `ensure_creates_private_dir`; `store.rs` `round_trip_and_default` (mode 0600); `tests/smoke.sh` (every data file 0600, every folder 0700, socket 0600) |
+| W1 | Agents started or restarted for the phone carry approval-bypass flags (for example `--allow-dangerously-skip-permissions`), so any signed-in device can switch a session into a no-approval mode. | **done** | Kiteline never starts agents with lowering flags. Take-over (the only place it restarts one) drops `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`, `--settings`, lowering `--permission-mode`, Codex `--yolo`, `-a never`, `-s danger-full-access`, `-c` approval/sandbox overrides, and tells the phone: `crates/kl-server/src/takeover.rs:51`, `takeover.rs:83`, `web/app.js:782` | — | `takeover.rs` `lowering_flags_are_dropped_and_reported` (25 cases); `tests/e2e/takeover.sh` |
+| W2 | Git actions from the phone run `git commit --no-verify`, skipping the project's pre-commit hooks. | **n/a** | Kiteline has no git/commit feature (no `commit` or `--no-verify` anywhere in `crates/` or `web/`). | When git actions are added: never `--no-verify`. | — |
+| W3 | The Origin check accepts a request with no `Origin`, so the CSRF defence rests on `SameSite` cookies alone. | **done** | Every non-GET/HEAD request needs an `Origin` equal to the host; missing/`null`/foreign → 403: `crates/kl-server/src/security.rs:100`, `security.rs:77`. Cookies also `SameSite=Strict`: `crates/kl-server/src/api.rs:37`. | — | `security.rs` `writes_need_a_matching_origin`, `origin_authority_only_accepts_serialized_http_origins`; `tests/api.rs` `strict_origin_on_every_state_changing_route`; `tests/smoke.sh` |
+| W4 | Text is typed into a terminal whenever a broadly matched program (any `node`, a login shell) is in the foreground. | **done** | No login-terminal feature. Text is typed only when the exact agent process `(pid, start)` is the terminal's foreground and the input line is empty: `crates/kl-server/src/send.rs:67`, `send.rs:164`; re-checked before Return on tmux/iTerm2: `send.rs:159`. | — | `send.rs` `history_sessions_are_refused`; `tests/e2e/fake-send.sh` (desk typing → 409, agent gone → 409) |
+| W5 | The public tunnel URL is treated as the main barrier in front of sign-in. | **done** | The URL is not treated as a secret: sign-in needs the password or a single-use 10-minute pairing code, and a password-only device stays pending until `kl devices approve`: `crates/kl-server/src/auth.rs:348`, `auth.rs:208`. Rate limit `auth.rs:442`. | — | `auth.rs` `sign_in_pending_then_cli_approve`, `pair_code_approves_once`, `rate_limit_per_ip`; `tests/api.rs` `full_pairing_and_session_flow`, `rate_limit_kicks_in` |
+| W6 | A bearer key in a file any local process can read unlocks a local-only HTTP API that can act on agents. | **done** | No local bearer key and no local-only HTTP API. The hook path is a `0600` socket that can only report events, never decide: `crates/kl-server/src/hooks.rs:291`, `hooks.rs:324`; decisions only via `Authed`: `crates/kl-server/src/api.rs:283`. | — | `hooks.rs` `first_answer_wins`, `desk_answer_withdraws_only_matching_card`; `tests/smoke.sh` (kl hook → socket → phone answer; no-Origin answer refused) |
+| W7 | A master token is kept outside the private data folder (for example in the project folder). | **done** | No master token. All state is in the data folder (`0700`), files written `0600`: `crates/kl-core/src/paths.rs:36`, `crates/kl-core/src/store.rs:26`. | — | `paths.rs` `ensure_creates_private_dir`; `store.rs` `round_trip_and_default` (mode 0600); `tests/smoke.sh` (every data file 0600, every folder 0700, socket 0600) |
 
 ## Review items (security)
 
@@ -42,7 +43,7 @@ Kiteline). The threat model is in [threat-model.md](threat-model.md).
 | R16 | Security disclosure policy. | **done** | [`SECURITY.md`](../SECURITY.md) | — | — |
 | R17 | Agent-to-agent messages are a prompt-injection channel; CI logs/automations are untrusted; E2E relay spec. | **n/a** | Agent-to-agent, automations and the relay are not built. | Design with these rules when built. | — |
 | R18 | External audit before Cloud GA. | **n/a** | Cloud not built. | — | — |
-| R19 | Take-over must not lower approvals/sandbox (from S1). | **done** | See S1. | — | See S1 |
+| R19 | Take-over must not lower approvals/sandbox (see W1). | **done** | See W1. | — | See W1 |
 
 ## Dependency findings (`cargo deny check`)
 
