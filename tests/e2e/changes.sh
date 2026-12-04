@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Changes view, phone API flow, with the fake Claude (tests/fake-agent/claude) in tmux working in a synthetic
-# repository under /tmp: view changes → one file's diff → comment on a line (sent to the agent) → turn on
-# "May commit and push" → a failing pre-commit hook blocks the commit and its output comes back → commit the
+# repository under /tmp: view changes → one file's diff → comment on a line (sent to the agent) → the phone can't
+# allow itself; `kl devices allow-commit` on the computer does → a failing pre-commit hook blocks the commit and its output comes back → commit the
 # chosen file (hooks run, the agent's login environment is used) → push to a local bare remote.
 # No account, no network, no cost. Run: tests/e2e/changes.sh   (needs: node, tmux, git, python3, target/debug/kl)
 set -u
@@ -81,15 +81,20 @@ sleep 0.5; $T capture-pane -p -t a | grep -q 'echo: In a.txt:2 — call it two, 
 COMMIT='{"message":"Spell out four","paths":["a.txt"],"confirm":true}'
 [ "$(code "$S/commit" "$COMMIT")" = 403 ] && ok "commit refused while the permission is off" || bad "commit without permission"
 [ "$(code "$S/push" '{"confirm":true}')" = 403 ] && ok "push refused while the permission is off" || bad "push without permission"
+DEV=$("$KL" devices | awk 'NR==1{print $1}')
 r=$(put /api/device/permissions '{"mayCommit":true}')
-[[ "$r" == *'"mayCommit":true'* ]] && ok "permission turned on by this phone" || bad "permission: $r"
+[[ "$r" == *on_computer* && "$r" == *"kl devices allow-commit $DEV"* ]] && ok "the phone can't allow itself; it is told the command" || bad "permission: $r"
+"$KL" devices allow-commit "$DEV" >/dev/null && ok "allowed on the computer (kl devices allow-commit)" || bad "allow-commit"
 "$KL" devices | grep -q 'may commit and push' && ok "kl devices shows it" || bad "kl devices: $("$KL" devices)"
+for _ in $(seq 1 20); do api "$B$S/changes" | js "d['mayCommit']" | grep -qx True && break; sleep 0.2; done
+api "$B$S/changes" | js "d['mayCommit']" | grep -qx True && ok "the server sees it" || bad "mayCommit still off"
 
 printf '#!/bin/sh\necho "pre-commit: refusing, TODO left in a.txt" >&2\nexit 1\n' > "$R/.git/hooks/pre-commit"; chmod +x "$R/.git/hooks/pre-commit"
 HEAD0=$(g rev-parse HEAD)
-r=$(post "$S/commit" "$COMMIT")
+r=$(post "$S/commit" '{"message":"Spell out four","paths":["a.txt","b.txt"],"confirm":true}')
 [[ "$r" == *commit_failed* && "$r" == *'pre-commit: refusing, TODO left in a.txt'* ]] && ok "failing hook blocks the commit, output returned" || bad "hook: $r"
 [ "$(g rev-parse HEAD)" = "$HEAD0" ] && ok "nothing committed" || bad "HEAD moved"
+[ "$(g status --porcelain | sort | tr '\n' ' ')" = " M a.txt ?? b.txt " ] && ok "nothing left staged (the new file is untracked again)" || bad "status: $(g status --porcelain)"
 
 printf '#!/bin/sh\ntouch "%s/hook-ran"\n' "$W" > "$R/.git/hooks/pre-commit"
 r=$(post "$S/commit" "$COMMIT")
@@ -108,5 +113,14 @@ r=$(post "$S/push" '{"confirm":true}')
 g checkout -q -b topic
 r=$(post "$S/push" '{"confirm":true}')
 [[ "$r" == *no_upstream* ]] && ok "no upstream → refused" || bad "no upstream: $r"
+g branch -q --set-upstream-to=origin/main
+r=$(post "$S/push" '{"confirm":true}')
+[[ "$r" == *upstream_name* ]] && ok "upstream with another name → refused" || bad "upstream name: $r"
+
+r=$(put /api/device/permissions '{"mayCommit":false}')
+[[ "$r" == *'"mayCommit":false'* ]] && ok "the phone turns it off itself" || bad "turn off: $r"
+[ "$(code "$S/push" '{"confirm":true}')" = 403 ] && ok "refused again once off" || bad "still allowed"
+"$KL" devices allow-commit "$DEV" >/dev/null && "$KL" devices deny-commit "$DEV" >/dev/null && ok "kl devices deny-commit" || bad "deny-commit"
+api "$B$S/changes" | js "d['mayCommit']" | grep -qx False && ok "off again after deny-commit" || bad "still on after deny-commit"
 echo; echo "$PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

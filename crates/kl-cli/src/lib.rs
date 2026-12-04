@@ -161,6 +161,16 @@ enum DeviceCmd {
         #[arg(allow_hyphen_values = true)]
         id: String,
     },
+    /// Let a device commit and push from the Changes view (each still asks to confirm; hooks run).
+    AllowCommit {
+        #[arg(allow_hyphen_values = true)]
+        id: String,
+    },
+    /// Stop a device from committing and pushing (the phone can also turn this off itself).
+    DenyCommit {
+        #[arg(allow_hyphen_values = true)]
+        id: String,
+    },
 }
 
 pub fn main() -> ExitCode {
@@ -484,6 +494,14 @@ fn devices(action: DeviceCmd) -> anyhow::Result<()> {
             anyhow::ensure!(n > 0, "no device with id {id}");
             println!("Removed {n} device(s).");
         }
+        DeviceCmd::AllowCommit { id } => {
+            let d = files.set_may_commit(&id, true)?;
+            println!("{} ({}) may now commit and push from the Changes view. Undo: kl devices deny-commit {}", d.id, d.name, d.id);
+        }
+        DeviceCmd::DenyCommit { id } => {
+            let d = files.set_may_commit(&id, false)?;
+            println!("{} ({}) may no longer commit or push.", d.id, d.name);
+        }
     }
     Ok(())
 }
@@ -608,9 +626,13 @@ mod tests {
 
     #[test]
     fn device_ids_starting_with_a_hyphen_are_ids_not_options() {
-        for action in ["revoke", "approve"] {
+        for action in ["revoke", "approve", "allow-commit", "deny-commit"] {
             let cli = Cli::try_parse_from(["kl", "devices", action, "-xY3k_9aB2cD"]).unwrap();
-            let Some(Cmd::Devices { action: Some(DeviceCmd::Revoke { id } | DeviceCmd::Approve { id }) }) = cli.cmd else {
+            let Some(Cmd::Devices {
+                action:
+                    Some(DeviceCmd::Revoke { id } | DeviceCmd::Approve { id } | DeviceCmd::AllowCommit { id } | DeviceCmd::DenyCommit { id }),
+            }) = cli.cmd
+            else {
                 panic!("{action}")
             };
             assert_eq!(id, "-xY3k_9aB2cD");

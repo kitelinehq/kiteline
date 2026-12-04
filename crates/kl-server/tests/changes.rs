@@ -115,6 +115,10 @@ fn send(method: &str, path: &str, cookie: &str, body: Value) -> Request<Body> {
         .unwrap()
 }
 
+fn device_id(cookie: &str) -> &str {
+    &cookie[..cookie.find('.').unwrap()]
+}
+
 /// An approved phone's cookie (password + pair code).
 fn phone(e: &Env) -> String {
     let code = e.files.new_pair_code().unwrap();
@@ -186,38 +190,55 @@ async fn not_a_repository_is_said_plainly() {
 }
 
 #[tokio::test]
-async fn permission_off_refuses_commit_and_push_and_only_this_phone_turns_it_on() {
+async fn only_the_computer_allows_commit_and_push_and_the_phone_can_turn_it_off() {
     let e = env();
     let r = svc(&e.app);
     let c = phone(&e);
     let other = phone(&e);
     fs::write(e.repo.join("a.txt"), "changed\n").unwrap();
     let body = json!({"message": "x", "paths": ["a.txt"], "confirm": true});
+    let allow = format!("kl devices allow-commit {}", device_id(&c));
     let (s, b) = call(&r, send("POST", &format!("/api/sessions/{SID}/commit"), &c, body.clone())).await;
-    assert_eq!((s, b["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_allowed")), "{b}");
+    assert_eq!((s, b["code"].as_str(), b["command"].as_str()), (StatusCode::FORBIDDEN, Some("not_allowed"), Some(allow.as_str())), "{b}");
+    assert!(b["error"].as_str().unwrap().contains(&allow), "{b}");
     let (s, _) = call(&r, send("POST", &format!("/api/sessions/{SID}/push"), &c, json!({"confirm": true}))).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+    let (_, sum) = call(&r, get(&format!("/api/sessions/{SID}/changes"), &c)).await;
+    assert_eq!((sum["mayCommit"].as_bool(), sum["allowCommand"].as_str()), (Some(false), Some(allow.as_str())));
     assert_eq!(git(&e.repo, &["rev-list", "--count", "HEAD"]).trim(), "1");
 
-    // Cross-site requests never reach the toggle.
-    let mut req = send("PUT", "/api/device/permissions", &c, json!({"mayCommit": true}));
-    req.headers_mut().insert(header::ORIGIN, "https://evil.example".parse().unwrap());
-    assert_eq!(call(&r, req).await.0, StatusCode::FORBIDDEN);
-
+    // The phone can't give itself the permission: it is told the command for the computer.
     let (s, b) = call(&r, send("PUT", "/api/device/permissions", &c, json!({"mayCommit": true}))).await;
-    assert_eq!((s, b["mayCommit"].as_bool()), (StatusCode::OK, Some(true)));
+    assert_eq!((s, b["code"].as_str()), (StatusCode::FORBIDDEN, Some("on_computer")), "{b}");
+    assert!(b["error"].as_str().unwrap().contains(&allow), "{b}");
+    assert!(!e.files.devices().unwrap().iter().any(|d| d.may_commit), "nothing changed");
+
+    // On the computer (what `kl devices allow-commit` does): this phone only.
+    e.files.set_may_commit(&device_id(&c)[..6], true).unwrap();
     let (_, list) = call(&r, get("/api/devices", &c)).await;
     let mine: Vec<_> =
         list["devices"].as_array().unwrap().iter().map(|d| (d["current"].as_bool().unwrap(), d["mayCommit"].as_bool().unwrap())).collect();
-    assert!(mine.contains(&(true, true)) && mine.contains(&(false, false)), "only the phone that asked: {mine:?}");
+    assert!(mine.contains(&(true, true)) && mine.contains(&(false, false)), "only the phone allowed: {mine:?}");
+    let (_, sum) = call(&r, get(&format!("/api/sessions/{SID}/changes"), &c)).await;
+    assert_eq!((sum["mayCommit"].as_bool(), sum.get("allowCommand")), (Some(true), None));
     let (s, _) = call(&r, send("POST", &format!("/api/sessions/{SID}/commit"), &other, body.clone())).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "the other phone is still off");
     // Without the confirm step, nothing happens.
     let (s, b) = call(&r, send("POST", &format!("/api/sessions/{SID}/commit"), &c, json!({"message": "x", "paths": ["a.txt"]}))).await;
     assert_eq!((s, b["code"].as_str()), (StatusCode::BAD_REQUEST, Some("confirm")));
     assert_eq!(git(&e.repo, &["rev-list", "--count", "HEAD"]).trim(), "1");
-    let on_disk = fs::read_to_string(e.app.paths.devices_file()).unwrap();
-    assert!(on_disk.contains("\"mayCommit\": true") || on_disk.contains("\"mayCommit\":true"), "stored with the device");
+
+    // Cross-site requests never reach the switch.
+    let mut req = send("PUT", "/api/device/permissions", &c, json!({"mayCommit": false}));
+    req.headers_mut().insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+    assert_eq!(call(&r, req).await.0, StatusCode::FORBIDDEN);
+    assert!(e.files.devices().unwrap().iter().any(|d| d.may_commit));
+    // The phone turns it off for itself.
+    let (s, b) = call(&r, send("PUT", "/api/device/permissions", &c, json!({"mayCommit": false}))).await;
+    assert_eq!((s, b["mayCommit"].as_bool()), (StatusCode::OK, Some(false)));
+    assert!(!e.files.devices().unwrap().iter().any(|d| d.may_commit), "stored with the device");
+    let (s, _) = call(&r, send("POST", &format!("/api/sessions/{SID}/commit"), &c, body)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -225,7 +246,7 @@ async fn commit_with_hooks_then_push_to_bare_remote() {
     let e = env();
     let r = svc(&e.app);
     let c = phone(&e);
-    call(&r, send("PUT", "/api/device/permissions", &c, json!({"mayCommit": true}))).await;
+    e.files.set_may_commit(device_id(&c), true).unwrap();
     fs::write(e.repo.join("a.txt"), "fixed\n").unwrap();
     fs::write(e.repo.join("keep.txt"), "not chosen\n").unwrap();
 
@@ -280,7 +301,7 @@ async fn changes_routes_follow_the_host_and_origin_rules() {
     let e = env();
     let r = svc(&e.app);
     let c = phone(&e);
-    e.app.auth.lock().unwrap().update_device(&c[..c.find('.').unwrap()], |d| d.may_commit = true);
+    e.files.set_may_commit(device_id(&c), true).unwrap();
     fs::write(e.repo.join("a.txt"), "changed\n").unwrap();
     let commit = json!({"message": "x", "paths": ["a.txt"], "confirm": true});
     let urls = [

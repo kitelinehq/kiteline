@@ -60,7 +60,8 @@ pub struct Device {
     /// may still hold such a subscription; it must not be accepted again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub push_gone: Vec<String>,
-    /// May commit and push from the Changes view. Off until this device turns it on for itself.
+    /// May commit and push from the Changes view. Off until allowed on the computer (`kl devices allow-commit`);
+    /// the phone itself can only turn it off.
     #[serde(default)]
     pub may_commit: bool,
 }
@@ -234,13 +235,24 @@ impl AuthFiles {
 
     /// Approve by id or unique id prefix. Returns the approved device.
     pub fn approve(&self, id: &str) -> anyhow::Result<Device> {
+        self.update_one(id, |d| d.status = DeviceStatus::Approved)
+    }
+
+    /// Allow or stop commit and push from the Changes view (id or unique id prefix). Allowing is done only
+    /// here, on the computer; a phone can only turn it off for itself.
+    pub fn set_may_commit(&self, id: &str, on: bool) -> anyhow::Result<Device> {
+        self.update_one(id, |d| d.may_commit = on)
+    }
+
+    /// Change the one device whose id starts with `id`. Returns it as changed.
+    fn update_one(&self, id: &str, f: impl FnOnce(&mut Device)) -> anyhow::Result<Device> {
         let mut found = None;
         let mut err = None;
         self.update_devices(|ds| {
             let hits: Vec<usize> = ds.iter().enumerate().filter(|(_, d)| d.id.starts_with(id)).map(|(i, _)| i).collect();
             match hits.as_slice() {
                 [i] => {
-                    ds[*i].status = DeviceStatus::Approved;
+                    f(&mut ds[*i]);
                     found = Some(ds[*i].clone());
                 }
                 [] => err = Some(anyhow::anyhow!("no device with id {id}")),

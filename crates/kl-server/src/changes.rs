@@ -55,7 +55,8 @@ fn reply<T: serde::Serialize>(r: Result<Result<T, Fail>, Response>) -> Response 
     }
 }
 
-/// `{repo: true, folder, branch, detached, initial, upstream, ahead, behind, files, moreFiles, mayCommit}`, or
+/// `{repo: true, folder, branch, detached, initial, upstream, ahead, behind, files, moreFiles, incomplete, skipped,
+/// mayCommit, allowCommand?}` (`allowCommand`: what to run on the computer to allow this phone), or
 /// `{repo: false, message, code, mayCommit}` when the session's folder is not in a repository (or is gone).
 pub async fn summary(State(app): State<AppState>, Authed(me): Authed, Path(id): Path<String>) -> Response {
     let r = with_repo(&app, &id, false, |repo| {
@@ -69,6 +70,9 @@ pub async fn summary(State(app): State<AppState>, Authed(me): Authed, Path(id): 
             v["repo"] = json!(true);
             v["folder"] = json!(folder);
             v["mayCommit"] = json!(me.may_commit);
+            if !me.may_commit {
+                v["allowCommand"] = json!(allow_command(&me.id));
+            }
             Json(v).into_response()
         }
         Ok(Err(f)) if matches!(f.code, "not_repo" | "no_folder") => {
@@ -87,12 +91,19 @@ pub async fn file(State(app): State<AppState>, Authed(_): Authed, Path(id): Path
     reply(with_repo(&app, &id, false, move |repo| repo.file_diff(&q.path)).await)
 }
 
-fn not_allowed() -> Response {
+/// The command that allows a phone to commit and push; it runs on the computer only.
+pub fn allow_command(device: &str) -> String {
+    format!("kl devices allow-commit {device}")
+}
+
+fn not_allowed(device: &str) -> Response {
+    let cmd = allow_command(device);
     (
         StatusCode::FORBIDDEN,
         Json(json!({
-            "error": "This phone may not commit or push. Turn on \u{201c}May commit and push\u{201d} in Settings.",
+            "error": format!("This phone may not commit or push. To allow it, run on your computer: {cmd}"),
             "code": "not_allowed",
+            "command": cmd,
         })),
     )
         .into_response()
@@ -113,7 +124,7 @@ pub struct CommitBody {
 /// Stage exactly the chosen files and commit them. Hooks run; on failure their output comes back.
 pub async fn commit(State(app): State<AppState>, Authed(me): Authed, Path(id): Path<String>, Json(body): Json<CommitBody>) -> Response {
     if !me.may_commit {
-        return not_allowed();
+        return not_allowed(&me.id);
     }
     if !body.confirm {
         return unconfirmed();
@@ -134,7 +145,7 @@ pub struct PushBody {
 /// Push the current branch to its upstream (never forced).
 pub async fn push(State(app): State<AppState>, Authed(me): Authed, Path(id): Path<String>, Json(body): Json<PushBody>) -> Response {
     if !me.may_commit {
-        return not_allowed();
+        return not_allowed(&me.id);
     }
     if !body.confirm {
         return unconfirmed();
@@ -149,12 +160,25 @@ pub struct PermissionsBody {
     may_commit: bool,
 }
 
-/// This phone's own permissions (a phone can change only its own).
+/// This phone's own permissions. A phone can only turn "May commit and push" off: someone holding the phone (or
+/// its cookie) must not be able to give it more power. Turning it on is `kl devices allow-commit` on the computer.
 pub async fn permissions(State(app): State<AppState>, Authed(me): Authed, Json(body): Json<PermissionsBody>) -> Response {
-    let ok = app.auth.lock().unwrap().update_device(&me.id, |d| d.may_commit = body.may_commit);
+    if body.may_commit {
+        let cmd = allow_command(&me.id);
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!("Allowing a phone to commit and push is done on the computer. Run there: {cmd}"),
+                "code": "on_computer",
+                "command": cmd,
+            })),
+        )
+            .into_response();
+    }
+    let ok = app.auth.lock().unwrap().update_device(&me.id, |d| d.may_commit = false);
     if !ok {
         return err(StatusCode::UNAUTHORIZED, "sign in first");
     }
-    tracing::info!(device = %me.id, may_commit = body.may_commit, "device permission changed from the phone");
-    Json(json!({ "mayCommit": body.may_commit })).into_response()
+    tracing::info!(device = %me.id, "commit and push turned off from the phone");
+    Json(json!({ "mayCommit": false })).into_response()
 }
