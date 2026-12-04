@@ -830,6 +830,128 @@ try {
     use(main);
   });
 
+  // New session sheet. /api/folders and POST /api/sessions are stubbed (what is installed depends on the machine;
+  // tests/e2e/new-session.sh starts a real fake agent); the conversation that opens is the fixture's.
+  const FOLDERS = { agents: [{ id: 'claude', name: 'Claude Code' }, { id: 'codex', name: 'Codex' }],
+    folders: [{ path: '/work/app', label: '/work/app' }, { path: '/work/api', label: '/work/api' }] };
+  function newStub(o) {
+    o.posts = [];
+    return async (u, opts, real) => {
+      const p = new URL(u).pathname;
+      if (p === '/api/folders') return json(o.folders || FOLDERS);
+      if (p === '/api/sessions' && opts.method === 'POST') { o.posts.push(JSON.parse(opts.body)); await sleep(50); return json(o.reply.body, o.reply.status); }
+      if (o.typeable && p === `/api/sessions/${ABC}` && (!opts.method || opts.method === 'GET')) {
+        const b = await (await real(u, opts)).json();
+        if (b.same) return json(b);
+        b.terminal = { kind: 'tmux', canType: true, keys: true };
+        b.session.liveState = 'open';
+        return json(b);
+      }
+    };
+  }
+
+  await step('new session: button on the list → sheet with installed agents, recent folders, labelled fields; Back returns', async () => {
+    const main = dom;
+    const o = { reply: { status: 201, body: {} } };
+    use(await open(`${BASE}/`, { stub: newStub(o) }));
+    const btn = await until(() => view() === 'list' && $('#new'), 'New session button');
+    assert.equal(btn.textContent, 'New session');
+    assert.equal(btn.querySelector('svg').getAttribute('aria-hidden'), 'true');
+    btn.click();
+    await until(() => view() === 'new' && $('#nf-folder'), 'sheet');
+    assert.equal(w.location.search, '?new');
+    assert.deepEqual(texts('h1'), ['New session']);
+    assert.ok(!$('#back').hidden && $('#backlabel').textContent === 'Sessions' && $('#menu').hidden);
+    assert.deepEqual(texts('.nf .chip'), ['Claude Code', 'Codex']);
+    assert.deepEqual($$('.nf .chip').map(c => c.getAttribute('aria-pressed')), ['true', 'false'], 'first installed agent chosen');
+    assert.equal($('.nf .chips').getAttribute('role'), 'group');
+    assert.equal(doc.getElementById($('.nf .chips').getAttribute('aria-labelledby')).textContent, 'Agent');
+    assert.equal($('label[for=nf-folder]').textContent, 'Folder');
+    assert.equal($('label[for=nf-prompt]').textContent, 'First message (optional)');
+    assert.equal($('#nf-folder').value, '/work/app', 'most recent folder filled in');
+    assert.deepEqual(texts('.pick'), ['/work/app', '/work/api']);
+    assert.deepEqual($$('.pick').map(b => b.getAttribute('aria-pressed')), ['true', 'false']);
+    $$('.pick')[1].click();
+    assert.equal($('#nf-folder').value, '/work/api');
+    assert.deepEqual($$('.pick').map(b => b.getAttribute('aria-pressed')), ['false', 'true']);
+    type($('#nf-folder'), '~/elsewhere');
+    assert.deepEqual($$('.pick').map(b => b.getAttribute('aria-pressed')), ['false', 'false'], 'typed path: no recent folder marked');
+    for (const el of [...$$('.nf .chip'), ...$$('.pick'), $('.newform button[type=submit]')]) assert.equal(el.tagName, 'BUTTON');
+    await back('list');
+    assert.equal(w.location.search, '');
+    dom.window.close();
+    use(main);
+  });
+
+  await step('new session: Start posts agent, folder and first message, then opens the session; Back goes to the list, not the sheet', async () => {
+    const main = dom;
+    const o = { reply: { status: 201, body: { id: 'claude:abc', tmux: 'kl-new-claude-1a2b3c', attach: 'tmux attach -t kl-new-claude-1a2b3c', prompt: { status: 'delivered' } } } };
+    use(await open(`${BASE}/?new`, { stub: newStub(o) }));
+    await until(() => view() === 'new' && $('#nf-folder'), 'sheet from a direct link');
+    $$('.nf .chip').find(c => c.textContent === 'Codex').click();
+    assert.deepEqual($$('.nf .chip').map(c => c.getAttribute('aria-pressed')), ['false', 'true']);
+    type($('#nf-folder'), '  ~/proj  ');
+    $('#nf-prompt').value = 'Add a README';
+    submit($('.newform'));
+    await until(() => $('.nf-status').textContent === 'Starting Codex…', 'starting status');
+    assert.ok($('.newform button[type=submit]').disabled, 'no double start');
+    await until(() => view() === 'detail', 'conversation opens');
+    assert.deepEqual(o.posts, [{ agent: 'codex', folder: '~/proj', prompt: 'Add a README' }]);
+    assert.equal(w.location.search, `?s=${ABC}`);
+    await until(() => $$('.log .msg').length, 'messages');
+    // Without a first message, nothing is sent for it.
+    $('#back').click();
+    await until(() => view() === 'list', 'back to the list');
+    assert.equal(w.location.search, '');
+    $('#new').click();
+    await until(() => view() === 'new' && $('#nf-folder'), 'sheet again');
+    submit($('.newform'));
+    await until(() => view() === 'detail' && $$('.log .msg').length, 'opened');
+    assert.deepEqual(o.posts[1], { agent: 'claude', folder: '/work/app' });
+    await sleep(200); // the list refresh after a start, so closing the window leaves nothing in flight
+    dom.window.close();
+    use(main);
+  });
+
+  await step('new session: refusals shown in place and Start works again; a first message that did not go in waits in the composer', async () => {
+    const main = dom;
+    const o = { reply: { status: 403, body: { error: 'Kiteline only starts agents in folders inside your home folder.', code: 'folder_refused' } }, typeable: true };
+    use(await open(`${BASE}/?new`, { stub: newStub(o) }));
+    await until(() => view() === 'new' && $('#nf-folder'), 'sheet');
+    type($('#nf-folder'), '');
+    submit($('.newform'));
+    assert.equal($('.newform .err').textContent, 'Choose a folder.');
+    assert.equal(o.posts.length, 0, 'nothing posted without a folder');
+    type($('#nf-folder'), '/etc');
+    submit($('.newform'));
+    await until(() => /home folder/.test($('.newform .err').textContent), 'refusal shown');
+    assert.equal($('.newform .err').getAttribute('role'), 'alert');
+    assert.equal(view(), 'new');
+    assert.ok(!$('.newform button[type=submit]').disabled, 'Start enabled again');
+    assert.equal($('#nf-folder').value, '/etc', 'what was typed stays');
+    o.reply = { status: 201, body: { id: 'claude:abc', tmux: 't', attach: 'a', prompt: { error: "Can't see the agent's input line.", code: 'no_prompt' } } };
+    $('#nf-prompt').value = 'Fix the flaky test';
+    submit($('.newform'));
+    const ta = await until(() => view() === 'detail' && $('#msg'), 'composer');
+    assert.equal(ta.value, 'Fix the flaky test', 'the first message waits in the composer');
+    assert.equal($('.composer .err').textContent, "Started. The first message was not sent: Can't see the agent's input line.");
+    w.localStorage.removeItem(`kl_draft_claude:abc`);
+    await sleep(200);
+    dom.window.close();
+    use(main);
+  });
+
+  await step('new session: nothing installed → says so, no Start', async () => {
+    const main = dom;
+    const o = { folders: { agents: [], folders: [] }, reply: { status: 500, body: {} } };
+    use(await open(`${BASE}/?new`, { stub: newStub(o) }));
+    await until(() => view() === 'new' && /installed/.test($('main').textContent), 'note');
+    assert.equal($('.lede').textContent, 'Neither Claude Code nor Codex is installed on the computer. Install one, then come back.');
+    assert.equal($('.newform'), null);
+    dom.window.close();
+    use(main);
+  });
+
   await step('service worker: always shows a notification; payload → title, body, tag, renotify, url; tap focuses and posts, or opens /?s=<id>', async () => {
     const shown = [], posted = [], opened = [], focused = [], listeners = {}, cache = new Map();
     let windows = [];

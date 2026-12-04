@@ -74,6 +74,7 @@ const ICON = {
   screen: () => icon('0 0 24 24', svg('rect', { x: 3, y: 5, width: 18, height: 14, rx: 2 }), svg('path', { d: 'M7 10l3 2-3 2M12 15h4' })),
   up: () => icon('0 0 18 18', svg('path', { d: 'M9 14V4M4.5 8.5 9 4l4.5 4.5' })),
   down: () => icon('0 0 18 18', svg('path', { d: 'M9 4v10M4.5 9.5 9 14l4.5-4.5' })),
+  plus: () => icon('0 0 16 16', svg('path', { d: 'M8 3v10M3 8h10' })),
   stop: () => svg('svg', { viewBox: '0 0 16 16', 'aria-hidden': 'true', focusable: 'false' }, svg('rect', { x: 3, y: 3, width: 10, height: 10, rx: 1.5, fill: 'currentColor' })),
 };
 
@@ -481,6 +482,7 @@ function listNodes() {
   if (app.list) return app.list;
   const L = {};
   L.h1 = h('h1', { class: 'vh', text: 'Sessions' });
+  L.newRow = h('div', { class: 'newrow' }, h('button', { class: 'btn line', type: 'button', id: 'new', onclick: () => newSession() }, ICON.plus(), 'New session'));
   L.search = h('input', { class: 'field', type: 'search', placeholder: 'Search sessions', 'aria-label': 'Search sessions', autocomplete: 'off' });
   L.search.addEventListener('input', () => { app.query = L.search.value; renderList(); });
   L.chips = h('div', { class: 'chips', role: 'toolbar', 'aria-label': 'Filter by agent' });
@@ -499,7 +501,7 @@ function listNodes() {
   L.histRows = h('ul', { class: 'rows' });
   L.nomatch = h('p', { class: 'nomatch muted', text: 'No sessions match.' });
   L.slot = null; L.slotKind = null; L.chipsKey = null;
-  L.nodes = [L.h1, L.tools, L.area, L.runHead, L.runRows, L.older, L.histHead, L.histRows, L.nomatch];
+  L.nodes = [L.h1, L.newRow, L.tools, L.area, L.runHead, L.runRows, L.older, L.histHead, L.histRows, L.nomatch];
   app.list = L;
   return L;
 }
@@ -800,6 +802,7 @@ function renderComposer() {
   const grow = () => { ta.style.height = 'auto'; ta.style.height = `${ta.scrollHeight + 2}px`; };
   ta.addEventListener('input', () => { grow(); try { localStorage.setItem(draftKey, ta.value); } catch { /* */ } });
   const err = h('p', { class: 'err', role: 'alert' });
+  if (app.startNote && app.startNote.id === id) { err.textContent = app.startNote.text; app.startNote = null; }
   const send = h('button', { class: 'btn', type: 'submit' }, 'Send');
   const stop = h('button', { class: 'btn line', type: 'button', id: 'stop' }, ICON.stop(), 'Stop');
   stop.addEventListener('click', async () => {
@@ -1253,9 +1256,86 @@ async function settings(push = true) {
   renderPush(notif);
 }
 
+// ---------- Screens: new session ----------
+// Agent (only those installed on the computer), folder (recent ones, or typed: the server checks it), an
+// optional first message. Start → the new session's conversation, which replaces this page in the history.
+async function newSession(push = true) {
+  if (push) history.pushState({ new: 1 }, '', '/?new');
+  setView('new');
+  const title = h('h1', { class: 'title', text: 'New session' });
+  show(title, h('p', { class: 'lede', text: 'Loading…' }));
+  const r = await api('/api/folders');
+  if (app.view !== 'new') return;
+  if (r.status === 401 || r.status === 403) return boot();
+  if (!r.ok) {
+    show(title, h('p', { class: 'err load-err', role: 'alert', text: r.body.error || "Couldn't load the folders. Check the connection, then try again." }));
+    return;
+  }
+  const agents = r.body.agents || [];
+  const folders = r.body.folders || [];
+  if (!agents.length) {
+    show(title, h('p', { class: 'lede', text: 'Neither Claude Code nor Codex is installed on the computer. Install one, then come back.' }));
+    return;
+  }
+  let agent = agents[0].id;
+  const chips = agents.map(a => h('button', { class: 'chip', type: 'button', 'data-k': a.id, 'aria-pressed': String(a.id === agent) }, a.name));
+  for (const c of chips) c.addEventListener('click', () => { agent = c.dataset.k; for (const x of chips) x.setAttribute('aria-pressed', String(x === c)); });
+  const input = h('input', { class: 'field', id: 'nf-folder', type: 'text', placeholder: '~/projects/app', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', 'aria-describedby': 'nf-folder-hint' });
+  const picks = folders.map(f => h('li', {}, h('button', { class: 'pick', type: 'button', 'data-path': f.path, 'aria-pressed': 'false' }, h('span', { class: 'm', text: f.label }))));
+  const mark = () => { for (const li of picks) { const b = li.firstChild; b.setAttribute('aria-pressed', String(b.dataset.path === input.value.trim())); } };
+  for (const li of picks) li.firstChild.addEventListener('click', () => { input.value = li.firstChild.dataset.path; mark(); });
+  input.addEventListener('input', mark);
+  if (folders.length) { input.value = folders[0].path; mark(); }
+  const prompt = h('textarea', { class: 'field', id: 'nf-prompt', rows: 3, placeholder: 'What should it do? You can also send this later.' });
+  const err = h('p', { class: 'err', role: 'alert' });
+  const status = h('p', { class: 'nf-status', role: 'status' });
+  const start = h('button', { class: 'btn wide', type: 'submit' }, 'Start');
+  let busy = false;
+  const form = h('form', {
+    class: 'newform',
+    onsubmit: async e => {
+      e.preventDefault();
+      if (busy) return;
+      err.textContent = '';
+      const folder = input.value.trim();
+      if (!folder) { err.textContent = 'Choose a folder.'; input.focus(); return; }
+      const text = prompt.value;
+      busy = true; start.disabled = true;
+      const name = (agents.find(a => a.id === agent) || {}).name || agent;
+      status.textContent = `Starting ${name}…`;
+      const res = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ agent, folder, prompt: text.trim() ? text : undefined }) },
+        'No connection. Check whether it started before trying again.');
+      busy = false; start.disabled = false; status.textContent = '';
+      if (app.view !== 'new') return;
+      if (!res.ok) { err.textContent = res.body.error || `Not started (${res.status})`; return; }
+      const id = res.body.id;
+      const p = res.body.prompt;
+      if (p && p.error) {
+        // Started, but the first message did not go in: keep it in the composer, say why.
+        try { localStorage.setItem(`kl_draft_${id}`, text); } catch { /* storage off */ }
+        app.startNote = { id, text: `Started. The first message was not sent: ${p.error}` };
+      }
+      // Opened from the list: Back returns there. From a direct link there is no list entry to go back to.
+      history.replaceState(history.state && history.state.new ? { s: id } : null, '', `/?s=${encodeURIComponent(id)}`);
+      loadSessions();
+      openSession(id, false);
+    },
+  },
+  h('div', { class: 'nf' },
+    h('div', { class: 'nf-label', id: 'nf-agent' }, 'Agent'),
+    h('div', { class: 'chips', role: 'group', 'aria-labelledby': 'nf-agent' }, chips)),
+  h('div', { class: 'nf' },
+    h('label', { class: 'nf-label', for: 'nf-folder', text: 'Folder' }), input,
+    h('p', { class: 'nf-hint', id: 'nf-folder-hint', text: 'A folder in your home folder on the computer.' })),
+  folders.length ? [h('div', { class: 'head', id: 'nf-recent' }, 'Recent folders'), h('ul', { class: 'picks', 'aria-labelledby': 'nf-recent' }, picks)] : null,
+  h('div', { class: 'nf' }, h('label', { class: 'nf-label', for: 'nf-prompt', text: 'First message (optional)' }), prompt),
+  h('div', { class: 'nf' }, err, status, start));
+  show(title, form);
+}
+
 // ---------- Navigation ----------
 function back() {
-  if (history.state && (history.state.s || history.state.settings)) { history.back(); return; }
+  if (history.state && (history.state.s || history.state.settings || history.state.new)) { history.back(); return; }
   // Opened directly from a link: Screen goes back to its conversation, everything else to the list.
   const q = new URLSearchParams(location.search);
   history.replaceState(null, '', app.view === 'screen' && q.get('s') ? `/?s=${encodeURIComponent(q.get('s'))}` : '/');
@@ -1267,6 +1347,7 @@ function route() {
   if (q.get('s') && q.has('screen')) return openScreen(q.get('s'), false);
   if (q.get('s')) return openSession(q.get('s'), false);
   if (q.has('settings')) return settings(false);
+  if (q.has('new')) return newSession(false);
   setView('list');
   renderList();
 }
@@ -1363,7 +1444,7 @@ async function boot() {
   }
   if (d.status !== 'approved') { app.me = null; return pending(d); }
   // Already in the app (the event stream closed and came back): keep the view and anything typed in it.
-  const resume = !!app.me && ['list', 'detail', 'screen', 'settings', 'paired'].includes(app.view);
+  const resume = !!app.me && ['list', 'detail', 'screen', 'settings', 'paired', 'new'].includes(app.view);
   app.me = d;
   reportPresence(looking());
   reconcilePush();

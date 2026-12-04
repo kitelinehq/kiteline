@@ -282,6 +282,25 @@ h1.lede.spaced { margin-top: 20px; }
 .form.bare { border-top: 0; padding-top: 0; }
 .waiting { margin: 16px 16px 0; font-size: 14px; color: var(--muted); }
 
+/* ---------- New session ---------- */
+.newrow { margin: 12px 16px 0; }
+.newrow .btn { width: 100%; }
+.newform { margin: 0; }
+.nf { margin: 20px 16px 0; }
+.nf-label { display: block; margin-bottom: 8px; font-size: 14px; line-height: 20px; font-weight: 550; }
+.nf .chips { flex-wrap: wrap; }
+.nf-hint { margin: 6px 0 0; font-size: 14px; line-height: 20px; color: var(--muted); }
+.nf textarea.field { min-height: 96px; resize: vertical; line-height: 22px; }
+.nf .field { background: var(--page); }
+.nf-status { margin: 0 0 8px; font-size: 14px; line-height: 20px; color: var(--muted); }
+.nf-status:empty { display: none; }
+.nf .err { margin: 0 0 8px; overflow-wrap: anywhere; }
+.picks { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
+.pick { display: flex; align-items: center; width: 100%; min-height: 48px; padding: 12px 16px; border: 0; border-bottom: 1px solid var(--line); background: none; text-align: left; cursor: pointer; }
+.pick .m { font: 400 14px/20px var(--mono); overflow-wrap: anywhere; min-width: 0; }
+.pick:active { background: var(--press); }
+.pick[aria-pressed="true"] { background: var(--raised); box-shadow: inset 3px 0 0 var(--ink); }
+
 /* ---------- Settings ---------- */
 .set { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
 .set li { display: flex; align-items: center; gap: 12px; min-height: 60px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
@@ -312,7 +331,7 @@ h1.lede.spaced { margin-top: 20px; }
 
 /* ---------- Motion: feedback only. Reduced motion: everything instant, the kite still ---------- */
 @media (prefers-reduced-motion: no-preference) {
-  .row, .textbtn, .back, .older, .chip, .key, .btn, .decide button, .signout, .sheet .link, .sheet details summary { transition: background-color 120ms ease-out, transform 120ms ease-out; }
+  .row, .pick, .textbtn, .back, .older, .chip, .key, .btn, .decide button, .signout, .sheet .link, .sheet details summary { transition: background-color 120ms ease-out, transform 120ms ease-out; }
 
   /* Status text change and card leaving: 160ms, opacity only. */
   .card, .slotwrap { transition: opacity 160ms ease-out; }
