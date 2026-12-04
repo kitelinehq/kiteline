@@ -1,22 +1,46 @@
 # Kiteline
 
-Your coding agents, from your phone. Kiteline runs on your Mac or Linux box, finds the
-Claude Code, Codex, Gemini CLI, Pi and OpenCode sessions you already have open, and shows them
-on your phone, live. One small Rust binary; nothing to install on the agents' side.
+**Answer your coding agents from your phone.**
 
-> **Status: phase 1 (read-only).** The phone can see every session, its live state
-> (working / waiting on you / open) and the conversation. Sending messages, approving tool calls
-> and notifications come in phase 2. Not yet released.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/phone-approval-dark.png">
+    <img src="docs/images/phone-approval-light.png" width="300" alt="The Kiteline phone app showing a command that Claude Code wants to run, with Allow and Deny buttons">
+  </picture>
+  <br><sub>The phone app, with sample data.</sub>
+</p>
 
-## Quick start
+Coding agents like Claude Code and Codex often stop and wait. They ask before they run a command, or they
+finish a task and wait for your next message. If you're away from your computer, the work just sits there.
 
-```sh
-kl setup              # choose the phone password
-kl serve --tunnel     # run, open an HTTPS link, print a pairing QR code
-```
+Kiteline puts those questions on your phone. You answer with a tap, and the agent carries on.
 
-Scan the QR code with your phone camera, sign in with the password, then add the page to your
-Home Screen. To keep Kiteline running in the background:
+## What you can do
+
+- **Allow or Deny** a command an agent wants to run, from wherever you are.
+- **Reply** to an agent with a new message, as if you were at the keyboard.
+- **Get a notification** when an agent needs you or has finished.
+- **See the live screen** of a session, or move a session into tmux so you can control it from the phone.
+
+Kiteline runs on your own Mac or Linux computer and works with the agent sessions you already have open.
+Your phone connects to it directly: over Tailscale, a Cloudflare tunnel or your local network. There is no
+Kiteline account and no app to download from an app store; the phone app is a page you add to your Home Screen.
+
+## Get started
+
+1. [Install Kiteline](#install) on the computer where your agents run.
+2. Choose a phone password and start Kiteline:
+
+   ```sh
+   kl setup
+   kl serve --tunnel
+   ```
+
+3. A QR code appears. Scan it with your phone's camera, then add the page to your Home Screen.
+
+That's it: open sessions show up on your phone, and questions from your agents appear as cards you can answer.
+
+To keep Kiteline running in the background, and to start it when you log in:
 
 ```sh
 kl install            # launchd on macOS, systemd --user on Linux
@@ -26,6 +50,22 @@ kl doctor             # explains any problem and how to fix it
 
 On a headless Linux server, `kl install` also tells you to turn on lingering once
 (`sudo loginctl enable-linger $USER`) so the service survives logout and reboot.
+
+To see questions that Claude Code asks before it runs a command, run `kl hooks install` once. For Codex, start
+it with `kl codex`. Details are under [Controlling sessions from the phone](#controlling-sessions-from-the-phone).
+
+## Install
+
+Build from source with a current Rust toolchain ([rustup.rs](https://rustup.rs)):
+
+```sh
+git clone https://github.com/kitelinehq/kiteline
+cd kiteline
+cargo install --locked --path crates/kl-cli   # puts kl and kiteline in ~/.cargo/bin
+```
+
+macOS or Linux. To upgrade, pull and run the same `cargo install` again, then `kl install` to restart the
+background service on the new version.
 
 ## How the phone connects
 
@@ -111,7 +151,7 @@ at the next restart.
   damaged, Kiteline turns notifications off rather than replace it (`kl doctor` explains); a new key means
   every phone turns notifications on again. `KL_PUSH_TEST_ENDPOINT` lets a local mock push service through
   and is for tests only (logged at start, flagged by `kl doctor`).
-- Kiteline **reads** agent transcripts (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.pi`) and types only into
+- Kiteline **reads** agent transcripts in your home folder (such as `~/.claude` and `~/.codex`) and types only into
   live sessions you send to from an approved phone; prompts are stripped of control characters first.
 
 ## Where things live
