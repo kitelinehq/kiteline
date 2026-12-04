@@ -37,6 +37,11 @@ for pair in x86_64:amd64 aarch64:arm64; do
     (cd "$work" && VERSION=$version ARCH=$arch "$NFPM" package --config nfpm.yaml --packager "$p" --target "$out/")
   done
 done
+# nfpm names pre-release packages with the package version (kiteline_0.1.0~rc.1_amd64.deb), but GitHub
+# renames "~" in release asset names to ".", which would break the names inside the .sha256 files. Name the
+# files with the release version instead (kiteline_0.1.0-rc.1_amd64.deb); the version inside keeps "~", so
+# a pre-release still sorts before the release.
+for f in "$out"/*~*; do if [ -e "$f" ]; then n=$(basename "$f"); mv "$f" "$out/${n//\~/-}"; fi; done
 
 (cd "$out" && for f in *; do
   case "$f" in *.sha256) continue ;; esac

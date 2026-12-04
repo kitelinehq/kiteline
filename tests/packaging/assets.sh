@@ -53,6 +53,7 @@ done
 for f in install.sh kiteline.rb kiteline_*_amd64.deb kiteline_*_arm64.deb kiteline-*.x86_64.rpm kiteline-*.aarch64.rpm; do
   set -- "$A"/$f; [ $# = 1 ] && [ -s "$1" ] && ok "extra: $(basename "$1")" || bad "extra $f: $*"
 done
+n=$(cd "$A" && ls | grep -c '[~ ]'); [ "$n" = 0 ] && ok "no asset name has ~ or a space (GitHub renames those)" || bad "asset names with ~ or space: $(cd "$A" && ls | grep '[~ ]')"
 base=$(sed -n 's#^ *url "\(.*\)/kiteline-x86_64-apple-darwin\.tar\.gz"$#\1#p' "$A/kiteline.rb")
 "$ROOT/packaging/homebrew/gen-formula.sh" "$V" "$base" "$A" > "$W/kiteline.rb" && diff -u "$W/kiteline.rb" "$A/kiteline.rb" \
   && ok "kiteline.rb = gen-formula.sh on these archives (base $base)" || bad "released kiteline.rb differs from the archives"

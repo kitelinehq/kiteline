@@ -166,7 +166,8 @@ cat > "$W/nfpm" <<'EOF'
 for f in kl kiteline LICENSE NOTICE; do [ -f "stage/$f" ] || { echo "no stage/$f"; exit 1; }; done
 [ -x stage/kl ] && [ -n "$VERSION" ] && [ -n "$ARCH" ] || { echo "env/mode"; exit 1; }
 echo "$5 $ARCH $VERSION" >> "$NFPM_LOG"
-case "$5" in deb) n="kiteline_${VERSION}_$ARCH.deb" ;; rpm) n="kiteline-$VERSION-1.$ARCH.rpm" ;; esac
+pv=$(echo "$VERSION" | tr - '~')   # like nfpm: the package version of 1.2.3-rc.1 is 1.2.3~rc.1, also in the file name
+case "$5" in deb) n="kiteline_${pv}_$ARCH.deb" ;; rpm) n="kiteline-$pv-1.$ARCH.rpm" ;; esac
 echo fake > "$7/$n"
 EOF
 chmod +x "$W/nfpm"
@@ -183,6 +184,12 @@ for t in $TARGETS; do grep -qF "sha256 \"$(sha256_of "$W/rel/kiteline-$t.tar.gz"
 [ $n = 4 ] && grep -q 'version "9.8.7"' "$f" && ok "formula: version, 4 URLs and checksums" || bad "formula ($n/4): $(cat "$f")"
 if command -v ruby >/dev/null 2>&1; then ruby -c "$f" >/dev/null && ok "formula: ruby -c" || bad "formula syntax"; fi
 [ -f "$W/out/kiteline.rb.sha256" ] && [ -f "$W/out/kiteline_9.8.7_amd64.deb.sha256" ] && ok "a .sha256 next to every package" || bad "package checksums: $(ls "$W/out")"
+# Pre-release: GitHub renames "~" in asset names to ".", so the package files must not have one.
+NFPM="$W/nfpm" NFPM_LOG=/dev/null packaging/build-packages.sh "$W/rel" "$W/outrc" 9.8.7-rc.1 v9.8.7-rc.1 example/kiteline-fork >"$W/bprc.log" 2>&1
+ls "$W/outrc" > "$W/outrc.ls"
+[ -f "$W/outrc/kiteline_9.8.7-rc.1_amd64.deb" ] && [ -f "$W/outrc/kiteline-9.8.7-rc.1-1.arm64.rpm" ] && ! grep -q '~' "$W/outrc.ls" \
+  && grep -q ' kiteline_9.8.7-rc.1_arm64.deb$' "$W/outrc/kiteline_9.8.7-rc.1_arm64.deb.sha256" \
+  && ok "pre-release package files named with - not ~ (GitHub renames ~), .sha256 names match" || bad "pre-release names: $(tr '\n' ' ' < "$W/outrc.ls") $(cat "$W/bprc.log")"
 # The formula URLs use the plan's tag; a tag that is not v<version> would give dead URLs, so the build stops.
 NFPM="$W/nfpm" NFPM_LOG=/dev/null packaging/build-packages.sh "$W/rel" "$W/out2" 9.8.7 kiteline-v9.8.7 example/kiteline-fork >"$W/bp2.log" 2>&1; rc=$?
 [ $rc != 0 ] && grep -q "release tag kiteline-v9.8.7 does not match version 9.8.7" "$W/bp2.log" && [ ! -e "$W/out2/kiteline.rb" ] \

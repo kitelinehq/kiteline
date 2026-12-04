@@ -14,7 +14,7 @@ runners and attaches to the GitHub Release:
 | `*.tar.gz.sha256`, `sha256.sum` | checksums (`sha256.sum` is what `install.sh` verifies against) |
 | `install.sh` | `install/install.sh` with `DEFAULT_REPO` set to the building repository (`KITELINE_REPO` overrides) |
 | `kiteline.rb` | Homebrew formula (`packaging/homebrew/kiteline.rb.in`) |
-| `kiteline_<ver>_{amd64,arm64}.deb`, `kiteline-<ver>-1.{x86_64,aarch64}.rpm` | Linux packages (`packaging/nfpm.yaml`) |
+| `kiteline_<ver>_{amd64,arm64}.deb`, `kiteline-<ver>-1.{x86_64,aarch64}.rpm` | Linux packages (`packaging/nfpm.yaml`) ; for a pre-release `<ver>` keeps its `-` (`0.1.0-rc.1`) because GitHub renames `~` in asset names, while the version inside the package is `0.1.0~rc.1` so it sorts before `0.1.0` |
 
 Each archive holds `kiteline-<target>/{kl,kiteline,LICENSE,NOTICE,README.md}`. The extras come from the
 `release-packages` job (`.github/workflows/release-packages.yml`, `packaging/build-packages.sh`), which works
