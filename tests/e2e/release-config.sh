@@ -67,9 +67,21 @@ if command -v ruby >/dev/null 2>&1; then
     ruby -ryaml -e 'd = YAML.load_file(ARGV[0]); exit((d.key?("on") || d.key?(true)) && d["jobs"].is_a?(Hash) && d["jobs"].all? { |_, j| j["runs-on"] || j["uses"] } ? 0 : 1)' "$y" \
       && ok "workflow shape (on, jobs, runs-on/uses): $y" || bad "workflow shape: $y"
   done
+  ruby -ryaml -e '
+    d = YAML.load_file(".github/workflows/ci.yml"); j = d["jobs"]
+    mac = j["macos"]; gate = mac["if"].to_s
+    ok = mac["strategy"]["matrix"]["os"].sort == %w[macos-13 macos-14] &&
+      %w[workflow_dispatch schedule refs/tags/].all? { |w| gate.include?(w) } && !gate.include?("pull_request") &&
+      j["linux"]["if"].nil? && j["linux-release-binary"]["steps"].any? { |s| s["run"].to_s.include?("tests/linux/systemd.sh") } &&
+      j["linux-release-binary"]["steps"].any? { |s| s["run"].to_s.include?("tests/e2e/install.sh") }
+    exit(ok ? 0 : 1)' && ok "ci.yml: Ubuntu always; macos-14 + macos-13 only on dispatch/schedule/tags; release binary: install + systemd" || bad "ci.yml job layout"
 else
   echo "SKIP  YAML checks (no ruby)"
 fi
+
+grep -q '^\[profile.dist\]' Cargo.toml && ok "Cargo.toml has the dist profile (dist builds with --profile dist)" || bad "no [profile.dist] in Cargo.toml"
+n=0; while read -r t; do [[ -z "$t" || "$t" == \#* ]] && continue; [ -x "tests/e2e/$t.sh" ] || { bad "MODEL_FREE lists $t but tests/e2e/$t.sh is not executable"; n=1; }; done < tests/e2e/MODEL_FREE
+[ $n = 0 ] && ok "every tests/e2e/MODEL_FREE entry is an executable script"
 
 # build-packages.sh on fake archives with a fake nfpm that checks its inputs.
 for t in $TARGETS; do make_release "$W/rel" "$W/fake/sysctl" "$t"; done
