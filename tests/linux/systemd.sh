@@ -29,14 +29,17 @@ PORT=$((32000 + RANDOM % 8000)); H="http://127.0.0.1:$PORT/api/health"
 fails=0; pass(){ echo "PASS  $*"; }; fail(){ echo "FAIL  $*"; fails=$((fails+1)); }
 cleanup(){ "$W/bin/kl" uninstall >/dev/null 2>&1; [ -n "${SERVE_PID:-}" ] && kill "$SERVE_PID" 2>/dev/null; rm -rf "$W"; }
 trap cleanup EXIT
-health_version(){ curl -fs "$H" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null; }
-wait_version(){ for _ in $(seq 1 40); do [ "$(health_version)" = "$1" ] && return 0; sleep 0.5; done; return 1; }
 main_pid(){ systemctl --user show kiteline.service -p MainPID --value; }
+# Which binary the service runs, by content: the exe of its main process (Linux /proc). Health versions can't tell
+# the patched "old" fixture from the new build in optimized release binaries, so versions come from --version only.
+exe_hash(){ p=$(main_pid); [ -n "$p" ] && [ "$p" != 0 ] && sha256_of "/proc/$p/exe" 2>/dev/null; }
+wait_bin(){ for _ in $(seq 1 40); do curl -fs "$H" >/dev/null 2>&1 && [ "$(exe_hash)" = "$1" ] && return 0; sleep 0.5; done; return 1; }
 hashes(){ (cd "$W" && find data home -type f ! -path 'data/bin/*' ! -path 'data/logs/*' ! -name '*.sock' ! -name 'runtime.json' ! -name '*.pid' | sort | while read -r f; do echo "$(sha256_of "$f") $f"; done); }
 
 NEWVER=$("$KL" --version | awk '{print $2}')
 OLDVER=$(make_old_binary "$KL" "$W/kl-old")
 make_release "$W/rel/old" "$W/kl-old"; make_release "$W/rel/new" "$KL"
+OLDH=$(sha256_of "$W/kl-old"); NEWH=$(sha256_of "$KL")
 serve "$W/rel" || exit 1
 inst(){ KITELINE_INSTALL_BASE="$SERVE_URL/$1" KITELINE_INSTALL_DIR="$W/bin" sh "$ROOT/install/install.sh" >"$W/install-$1.log" 2>&1; }
 
@@ -47,7 +50,7 @@ printf 'port = %s\ncodex_server = false\nscan_interval_secs = 5\n' "$PORT" > "$K
 "$W/bin/kl" install >"$W/kl-install-1.log" 2>&1 && pass "kl install" || fail "kl install: $(cat "$W/kl-install-1.log")"
 [ -f "$UNIT" ] && grep -q "ExecStart=\"$KITELINE_HOME/bin/kiteline\" serve" "$UNIT" && pass "unit runs the stable copy" || fail "unit: $(cat "$UNIT" 2>&1)"
 systemctl --user is-enabled kiteline.service | grep -q enabled && pass "unit enabled" || fail "unit not enabled"
-wait_version "$OLDVER" && pass "service answers as $OLDVER" || fail "service not up: $(journalctl --user -u kiteline.service -n 20 --no-pager 2>&1)"
+wait_bin "$OLDH" && pass "service answers, running the $OLDVER binary" || fail "service not up on the $OLDVER binary (exe $(exe_hash)): $(journalctl --user -u kiteline.service -n 20 --no-pager 2>&1)"
 "$W/bin/kl" status >/dev/null && pass "kl status" || fail "kl status"
 "$W/bin/kl" doctor 2>&1 | grep -q 'lingering on' && pass "doctor sees lingering on" || fail "doctor linger: $("$W/bin/kl" doctor 2>&1 | grep -i linger)"
 
@@ -59,15 +62,15 @@ echo '{"theme":"dark","hooks":{"Stop":[{"matcher":"*","hooks":[{"type":"command"
 
 echo "--- crash: kill -9 -> restart"
 P1=$(main_pid); kill -9 "$P1"; sleep 4
-P2=$(main_pid); [ "$P2" != "$P1" ] && [ "$P2" != 0 ] && wait_version "$OLDVER" && pass "restarted after kill -9" || fail "not restarted ($P1 -> $P2)"
+P2=$(main_pid); [ "$P2" != "$P1" ] && [ "$P2" != 0 ] && wait_bin "$OLDH" && pass "restarted after kill -9" || fail "not restarted ($P1 -> $P2)"
 
 echo "--- upgrade to $NEWVER"
 hashes > "$W/before.txt"; cp "$UNIT" "$W/unit.before"
 inst new && [ "$("$W/bin/kl" --version)" = "kl $NEWVER" ] && pass "install.sh: $NEWVER over $OLDVER" || fail "install.sh new: $(cat "$W/install-new.log")"
 grep -q "restart it on this version with:  kl install" "$W/install-new.log" && pass "install.sh says to run kl install" || fail "no kl install hint"
-[ "$(health_version)" = "$OLDVER" ] && pass "service untouched until kl install" || fail "service changed by install.sh alone"
+P2b=$(main_pid); [ "$P2b" = "$P2" ] && [ "$(exe_hash)" = "$OLDH" ] && curl -fs "$H" >/dev/null && pass "service untouched until kl install" || fail "service changed by install.sh alone ($P2 -> $P2b)"
 "$W/bin/kl" install >"$W/kl-install-2.log" 2>&1 && pass "kl install (upgrade)" || fail "kl install upgrade: $(cat "$W/kl-install-2.log")"
-wait_version "$NEWVER" && pass "service restarted on $NEWVER" || fail "service still on $(health_version) after upgrade"
+wait_bin "$NEWH" && pass "service restarted on the $NEWVER binary" || fail "service not on the new binary after upgrade (exe $(exe_hash))"
 P3=$(main_pid); [ "$P3" != "$P2" ] && pass "new main process" || fail "same PID $P3 after upgrade"
 [ "$(sha256_of "$KITELINE_HOME/bin/kiteline")" = "$(sha256_of "$KL")" ] && pass "stable copy replaced in place" || fail "stable copy not the new binary"
 diff -u "$W/unit.before" "$UNIT" && pass "unit file unchanged" || fail "unit file changed"
