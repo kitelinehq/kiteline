@@ -120,7 +120,7 @@ permission you grant is up to the agent's own permission system.
 | Threat | Mitigation | Code |
 | --- | --- | --- |
 | Tampered or truncated archive | `install.sh` downloads `sha256.sum` from the same release and refuses to install on a mismatch or if it cannot verify; HTTPS only (`curl --proto =https`, `wget --https-only`). | `install/install.sh:94`, `install/install.sh:147` |
-| Malicious or vulnerable dependency | `Cargo.lock` is committed; `cargo deny check` (advisories, licenses, sources) runs in CI. | `deny.toml`, `.github/workflows/ci.yml` |
+| Malicious or vulnerable dependency | `Cargo.lock` is committed; `cargo deny check` (RustSec advisories, licences, crates.io only) runs in CI. Two advisories are accepted with a reason (see [security-findings.md](security-findings.md), D1–D2). | `deny.toml`, `.github/workflows/ci.yml` |
 
 ## Known limits
 
@@ -148,4 +148,6 @@ permission you grant is up to the agent's own permission system.
   **(not built)**.
 - **Sign-in attempts are rate limited, not locked out**, and there is no push alert on repeated failures
   **(not built)**.
+- **A known timing weakness in a crypto dependency** (`crypto-bigint` 0.5 under `p256`, used for Web Push) has no
+  fixed release on that line; accepted until `p256` 0.14 ships (security-findings.md D1).
 - **Agent-to-agent messaging, automations and Kiteline Cloud do not exist yet**; their threats are not covered here.

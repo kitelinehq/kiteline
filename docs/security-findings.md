@@ -43,3 +43,16 @@ Kiteline). The threat model is in [threat-model.md](threat-model.md).
 | R17 | Agent-to-agent messages are a prompt-injection channel; CI logs/automations are untrusted; E2E relay spec. | **n/a** | Agent-to-agent, automations and the relay are not built. | Design with these rules when built. | — |
 | R18 | External audit before Cloud GA. | **n/a** | Cloud not built. | — | — |
 | R19 | Take-over must not lower approvals/sandbox (from S1). | **done** | See S1. | — | See S1 |
+
+## Dependency findings (`cargo deny check`)
+
+`deny.toml` denies RustSec advisories (vulnerable, unmaintained, unsound, yanked), allows only Apache-2.0, MIT,
+BSD-2/3-Clause, ISC, Unicode-3.0/Unicode-DFS-2016, Zlib, MPL-2.0 and CC0-1.0 licences, crates.io only, and warns
+on duplicate versions. It runs in CI (Ubuntu job). Exceptions, each with a reason in `deny.toml`:
+
+| # | Finding | Status | Why accepted for now | Planned fix |
+| --- | --- | --- | --- | --- |
+| D1 | RUSTSEC-2026-0387: `crypto-bigint` 0.5.5 (via `p256` 0.13) has operations that may branch on secrets. | **ignored, documented** | No fixed 0.5 release; the fix (0.7.6) is used by no released `p256`. Kiteline uses `p256` only for Web Push: VAPID signatures with the install's key and ECDH with a fresh key per message. Exploiting it needs precise timing of many operations on this computer. | Move to `p256` 0.14 when released. |
+| D2 | RUSTSEC-2026-0543: `chrono` is unmaintained. | **ignored, documented** | No vulnerability; used for timestamps and JSON dates. | Migrate to `jiff` or `time`. |
+| D3 | `webpki-roots` is under CDLA-Permissive-2.0 (not in the allow-list). | **exception for this crate** | It is Mozilla's root certificate list as data, under a permissive data licence; used for TLS to push services. | — |
+| D4 | Duplicate versions (`rand`, `getrandom`, `digest`, `sha2`, `syn`, …: two each). | **warning** | Older crypto crates (`p256`/`argon2` 0.x lines) and `tokio-tungstenite` pull older versions. Build size only. | Fold away as those dependencies update. |
