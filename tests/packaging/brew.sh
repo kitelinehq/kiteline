@@ -22,6 +22,9 @@ step(){ echo; echo "== $1"; }
 [ "$(uname -s)" = Darwin ] || { echo "macOS only" >&2; exit 2; }
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
 export HOMEBREW_CLEANUP_PERIODIC_FULL_DAYS=3650   # no unrelated full cleanup on this runner
+# Like a default Homebrew: `brew upgrade` removes the old keg (CI images often set HOMEBREW_NO_INSTALL_CLEANUP).
+env | grep '^HOMEBREW_' | sort
+unset HOMEBREW_NO_INSTALL_CLEANUP
 TAP=kltest/local F=kltest/local/kiteline
 W=$(mktemp -d "${TMPDIR:-/tmp}/kl-brew.XXXXXX"); W=$(cd "$W" && pwd -P)
 cleanup() { brew uninstall --force kiteline >/dev/null 2>&1; brew untap "$TAP" >/dev/null 2>&1; rm -rf "$W"; }
@@ -39,7 +42,7 @@ check_bins() { # VERSION LABEL
     out=$("$P/bin/$b" --version 2>&1)
     [ "$(echo "$out" | awk '{print $2}')" = "$1" ] && ok "$2: $P/bin/$b --version: $out" || bad "$2: $b: $out (want $1)"
   done
-  [ "$(command -v kl)" = "$P/bin/kl" ] && ok "$2: kl on PATH is Homebrew's" || bad "$2: command -v kl = $(command -v kl)"
+  hash -r; [ "$(command -v kl)" = "$P/bin/kl" ] && ok "$2: kl on PATH is Homebrew's" || bad "$2: command -v kl = $(command -v kl)"
   [ "$(brew list --versions kiteline)" = "kiteline $1" ] && ok "$2: brew list: kiteline $1" || bad "$2: brew list: $(brew list --versions kiteline)"
 }
 
@@ -93,12 +96,13 @@ step "4. brew uninstall + untap"
 cache=$(brew --cache "$F" 2>/dev/null)
 brew uninstall kiteline >"$W/un2.log" 2>&1 && ok "brew uninstall" || bad "uninstall: $(cat "$W/un2.log")"
 [ -z "$(leftovers)" ] && ok "no keg, opt, link or bin entry left" || bad "left: $(leftovers)"
-! brew list kiteline >/dev/null 2>&1 && [ -z "$(command -v kl)" ] && ok "brew list: not installed; kl not on PATH" || bad "still installed: $(command -v kl)"
+hash -r; ! brew list kiteline >/dev/null 2>&1 && [ -z "$(command -v kl)" ] && ok "brew list: not installed; kl not on PATH" || bad "still installed: $(command -v kl)"
 brew untap "$TAP" >"$W/untap.log" 2>&1 && [ ! -e "$TD" ] && ok "brew untap: tap folder gone" || bad "untap: $(cat "$W/untap.log")"
 echo "cached: $(ls -d "$cache" "$(brew --cache)"/kiteline--* "$(brew --cache)"/downloads/*--kiteline-* 2>/dev/null | tr '\n' ' ')"
 rm -f "$cache" "$(brew --cache)"/kiteline--* "$(brew --cache)"/downloads/*--kiteline-*   # brew keeps downloads until `brew cleanup`
-left=$(find "$P" "$(brew --cache)" -maxdepth 4 -iname '*kiteline*' 2>/dev/null)
-[ -z "$left" ] && ok "nothing named kiteline under $P or the Homebrew cache" || bad "left: $left"
+# Homebrew keeps an empty lock file per formula it ever installed (var/homebrew/locks); that is Homebrew's own.
+left=$(find "$P" "$(brew --cache)" -maxdepth 4 -iname '*kiteline*' ! -path "$P/var/homebrew/locks/*" 2>/dev/null)
+[ -z "$left" ] && ok "nothing named kiteline under $P or the Homebrew cache (besides Homebrew's lock file)" || bad "left: $left"
 
 step "5. release install.sh from the same archives"
 if [ -f "$A/install.sh" ]; then

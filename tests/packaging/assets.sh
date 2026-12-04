@@ -21,7 +21,7 @@ ls -l "$A"
 have=$(cd "$A" && ls kiteline-*.tar.gz | sort | tr '\n' ' ')
 want=$(for t in $TARGETS; do echo "kiteline-$t.tar.gz"; done | sort | tr '\n' ' ')
 [ "$have" = "$want" ] && ok "the 4 archives: $have" || bad "archives: $have (want $want)"
-names=$(awk '{ n = $2; sub(/^\*/, "", n); print n }' "$A/sha256.sum" | sort | tr '\n' ' ')
+names=$(tr -d '\r' < "$A/sha256.sum" | awk 'NF { n = $2; sub(/^\*/, "", n); print n }' | sort | tr '\n' ' ')
 [ "$names" = "$want" ] && ok "sha256.sum lists exactly the 4 archives" || bad "sha256.sum lists: $names"
 (cd "$A" && sha256sum -c --strict sha256.sum) >"$W/sum.log" 2>&1 && ok "sha256.sum verifies" || bad "sha256.sum: $(cat "$W/sum.log")"
 n=0 m=0

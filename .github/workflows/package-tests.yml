@@ -43,9 +43,6 @@ jobs:
   assets:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    outputs:
-      version: ${{ steps.v.outputs.version }}
-      old_version: ${{ steps.old.outputs.old_version }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -58,16 +55,35 @@ jobs:
           merge-multiple: true
           run-id: ${{ inputs.run_id || github.run_id }}
           github-token: ${{ inputs.run_id != '' && github.token || '' }}
-      - id: v
-        run: echo "version=$(jq -r '.releases[0].app_version' assets/plan-dist-manifest.json)" >> "$GITHUB_OUTPUT"
       - name: Check the assets
-        run: tests/packaging/assets.sh assets "${{ steps.v.outputs.version }}" "$GITHUB_REPOSITORY"
-      - name: Older .deb/.rpm to upgrade from (pinned nfpm)
+        run: tests/packaging/assets.sh assets "$(jq -r '.releases[0].app_version' assets/plan-dist-manifest.json)" "$GITHUB_REPOSITORY"
+
+  old-packages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.old.outputs.version }}
+      old_version: ${{ steps.old.outputs.old_version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Fetch the release archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: artifacts-*
+          path: assets/
+          merge-multiple: true
+          run-id: ${{ inputs.run_id || github.run_id }}
+          github-token: ${{ inputs.run_id != '' && github.token || '' }}
+      - name: Older .deb/.rpm to upgrade from (same archives, older version string, pinned nfpm)
         id: old
         run: |
+          version=$(jq -r '.releases[0].app_version' assets/plan-dist-manifest.json)
           nfpm=$(packaging/install-nfpm.sh "$RUNNER_TEMP/nfpm")
-          old=$(tests/packaging/make-old-release.sh assets old-archives "${{ steps.v.outputs.version }}")
+          old=$(tests/packaging/make-old-release.sh assets old-archives "$version")
           NFPM=$nfpm packaging/build-packages.sh old-archives old-packages "$old" "v$old" "$GITHUB_REPOSITORY"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "old_version=$old" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         with:
@@ -79,7 +95,7 @@ jobs:
           retention-days: 3
 
   deb:
-    needs: assets
+    needs: old-packages
     strategy:
       fail-fast: false
       matrix:
@@ -102,10 +118,10 @@ jobs:
           name: test-old-packages
           path: old/
       - name: apt/dpkg install, upgrade, remove, purge
-        run: tests/packaging/linux-pkg.sh deb assets "${{ needs.assets.outputs.version }}" old "${{ needs.assets.outputs.old_version }}"
+        run: tests/packaging/linux-pkg.sh deb assets "${{ needs.old-packages.outputs.version }}" old "${{ needs.old-packages.outputs.old_version }}"
 
   rpm:
-    needs: assets
+    needs: old-packages
     strategy:
       fail-fast: false
       matrix:
@@ -131,7 +147,7 @@ jobs:
           name: test-old-packages
           path: old/
       - name: dnf/rpm install, upgrade, remove
-        run: tests/packaging/linux-pkg.sh rpm assets "${{ needs.assets.outputs.version }}" old "${{ needs.assets.outputs.old_version }}"
+        run: tests/packaging/linux-pkg.sh rpm assets "${{ needs.old-packages.outputs.version }}" old "${{ needs.old-packages.outputs.old_version }}"
 
   homebrew:
     if: ${{ !inputs.skip_macos }}
