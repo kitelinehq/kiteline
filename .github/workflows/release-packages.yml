@@ -1,0 +1,62 @@
+# Release extras built from the cargo-dist archives: install.sh (pointed at this repo), the Homebrew formula
+# (kiteline.rb) and .deb/.rpm for x86_64 and arm64 Linux. Called by release.yml (dist-workspace.toml:
+# global-artifacts-jobs); the uploaded "artifacts-*" files are attached to the GitHub Release by its host job.
+name: release-packages
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    env:
+      PLAN: ${{ inputs.plan }}
+      NFPM_VERSION: v2.41.1
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Fetch the release archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: artifacts-build-local-*
+          path: dist-archives/
+          merge-multiple: true
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Install nfpm
+        run: |
+          go install "github.com/goreleaser/nfpm/v2/cmd/nfpm@${NFPM_VERSION}"
+          nfpm --version
+      - name: Build install.sh, Homebrew formula, .deb and .rpm
+        run: |
+          version=$(jq -r '.releases[0].app_version' <<<"$PLAN")
+          echo "version $version"
+          ls -l dist-archives/
+          packaging/build-packages.sh dist-archives packages "$version" "$GITHUB_REPOSITORY"
+      - name: Check the packages
+        run: |
+          set -x
+          dpkg-deb --info packages/kiteline_*_amd64.deb
+          dpkg-deb --contents packages/kiteline_*_amd64.deb | grep -E '/usr/bin/kl$'
+          command -v rpm || { sudo apt-get update -qq && sudo apt-get install -y -qq rpm; }
+          rpm -qpl packages/kiteline-*.x86_64.rpm | grep -x /usr/bin/kl
+          sudo dpkg -i packages/kiteline_*_amd64.deb
+          /usr/bin/kl --version
+          sudo dpkg -r kiteline
+          sh -n packages/install.sh
+          ruby -c packages/kiteline.rb
+      - uses: actions/upload-artifact@v7
+        with:
+          name: artifacts-release-packages
+          path: packages/*

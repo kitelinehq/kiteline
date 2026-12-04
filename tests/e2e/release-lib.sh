@@ -1,5 +1,6 @@
 # Shared helpers for the release e2e scripts (install.sh, upgrade.sh). Source it; needs bash, python3, tar.
-# Fake releases use the same layout as cargo-dist: kiteline-<target>.tar.gz holding kiteline-<target>/{kl,kiteline},
+# Fake releases use the same layout as cargo-dist: kiteline-<target>.tar.gz holding
+# kiteline-<target>/{kl,kiteline,README.md,LICENSE,NOTICE},
 # plus sha256.sum with "<sha256> *<file>" lines.
 
 # The release target the installer picks on this machine.
@@ -24,7 +25,7 @@ make_release() {
   mkdir -p "$dir" "$stage/kiteline-$target"
   cp "$bin" "$stage/kiteline-$target/kl"
   ln "$stage/kiteline-$target/kl" "$stage/kiteline-$target/kiteline"   # tar stores it once: a smaller, faster fixture
-  echo "release fixture" > "$stage/kiteline-$target/README.md"
+  for f in README.md LICENSE NOTICE; do echo "release fixture" > "$stage/kiteline-$target/$f"; done   # as dist packs them
   tar -czf "$dir/kiteline-$target.tar.gz" -C "$stage" "kiteline-$target"
   rm -rf "$stage"
   (cd "$dir" && for f in kiteline-*.tar.gz; do printf '%s *%s\n' "$(sha256_of "$f")" "$f"; done > sha256.sum)

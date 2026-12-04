@@ -1,3 +1,4 @@
 # Model-free e2e scripts the gate runs (one name per line, no .sh)
 install
 upgrade
+release-config
