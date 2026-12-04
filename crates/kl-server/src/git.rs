@@ -2,16 +2,17 @@
 //!
 //! git always runs from an argument list (never a shell) in the repository root, with a timeout and capped
 //! output. Reads (status, diff) never run code from the repository's config: no fsmonitor, no external diff,
-//! no textconv, no clean/smudge filters, no pager, no prompts, no optional locks. Writes (add, commit, push) use
+//! no textconv, no clean/smudge filters (also not a submodule's), no pager, no prompts, no optional locks, and no
+//! network (a partial clone's missing objects are not fetched; no ssh command or credential helper runs). Writes (add, commit, push) use
 //! the person's normal config and their login environment (taken from the agent's process when it is running),
 //! so hooks run (never `--no-verify`), credential helpers and the SSH agent work, and LFS filters apply.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -30,6 +31,11 @@ pub const MAX_OUTPUT: usize = 8 << 10;
 /// Untracked files larger than this are not read to count their lines.
 const MAX_COUNT_BYTES: u64 = 1 << 20;
 const MAX_MESSAGE: usize = 10_000;
+/// How long a finished command's output may still be read: a background process it left (a hook's) can hold the
+/// pipes open forever.
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+/// git reads running at once in one repository (summaries and diffs from several phones or tabs).
+const MAX_READERS: usize = 2;
 
 /// Why a git action was refused or failed. `output`: what git (and its hooks) printed, cut to the end.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,7 +85,18 @@ const KEEP_ENV: &[&str] = &[
     "GIT_AUTHOR_EMAIL",
     "GIT_COMMITTER_NAME",
     "GIT_COMMITTER_EMAIL",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
 ];
+
+/// Kept for writes only: they run programs (ssh, password prompts) that a read never needs.
+const WRITE_ONLY_ENV: &[&str] = &["GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT", "GIT_ASKPASS", "SSH_ASKPASS"];
 
 /// The variables git may see, from a login environment (`KEY=value` entries or pairs). Everything that would
 /// point git at another repository, index or config injection (`GIT_DIR`, `GIT_INDEX_FILE`, `GIT_CONFIG_*`
@@ -123,6 +140,9 @@ pub struct Out {
     /// stdout or stderr went over the cap and was cut.
     pub cut: bool,
     pub timed_out: bool,
+    /// The output pipes were still open after the command ended (something it started holds them): what was read
+    /// until then is kept.
+    pub abandoned: bool,
 }
 
 impl Out {
@@ -144,55 +164,78 @@ impl Out {
     }
 }
 
-fn drain<R: Read + Send + 'static>(mut r: R, cap: usize) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+type Buf = Arc<Mutex<(Vec<u8>, bool)>>;
+
+/// Read a pipe to the end into `buf` (up to `cap` bytes; the rest is read and dropped), then say so on `done`.
+fn drain<R: Read + Send + 'static>(mut r: R, cap: usize, buf: Buf, done: mpsc::Sender<()>) {
     std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 16 << 10];
-        let mut cut = false;
+        let mut chunk = [0u8; 16 << 10];
         loop {
-            match r.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+            match r.read(&mut chunk) {
+                Ok(0) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
                 Ok(n) => {
-                    let room = cap.saturating_sub(out.len());
+                    let mut b = buf.lock().unwrap();
+                    let room = cap.saturating_sub(b.0.len());
                     if n > room {
-                        cut = true;
+                        b.1 = true;
                     }
-                    out.extend_from_slice(&buf[..n.min(room)]);
+                    b.0.extend_from_slice(&chunk[..n.min(room)]);
                 }
             }
         }
-        (out, cut)
-    })
+        let _ = done.send(());
+    });
 }
 
-/// Run a prepared command: own process group (a timeout kills hooks too), capped output, a deadline.
-pub fn run(mut cmd: Command, stdin: Option<&[u8]>, cap: usize, timeout: Duration) -> std::io::Result<Out> {
+/// Has `pid` (our child) ended? It is not reaped, so its pid, and with it the process group id, stays reserved
+/// until [`std::process::Child::wait`].
+fn ended(pid: i32) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+    if r == 0 {
+        unsafe { info.si_pid() != 0 }
+    } else {
+        // Any error but EINTR (ECHILD: nothing to wait for) counts as ended: wait() below then returns at once.
+        std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+    }
+}
+
+/// Run a prepared command in its own process group with capped output and a deadline. It never hangs: on the
+/// deadline the whole group is killed; when the command ends, whatever it left running in its group (a hook's
+/// background job) is killed too; and output pipes still held open after that (by something that left the group)
+/// are given [`DRAIN_GRACE`], then abandoned.
+pub fn run(mut cmd: Command, cap: usize, timeout: Duration) -> std::io::Result<Out> {
     use std::os::unix::process::CommandExt;
-    cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.process_group(0);
     let mut child = cmd.spawn()?;
-    if let (Some(data), Some(mut w)) = (stdin, child.stdin.take()) {
-        let _ = w.write_all(data);
-    }
-    let out = drain(child.stdout.take().expect("piped"), cap);
-    let err = drain(child.stderr.take().expect("piped"), cap);
+    let pid = child.id() as i32;
+    let (tx, rx) = mpsc::channel();
+    let (out, err): (Buf, Buf) = Default::default();
+    drain(child.stdout.take().expect("piped"), cap, out.clone(), tx.clone());
+    drain(child.stderr.take().expect("piped"), cap, err.clone(), tx);
     let t0 = Instant::now();
     let mut timed_out = false;
-    let status = loop {
-        if let Some(s) = child.try_wait()? {
-            break Some(s);
-        }
+    while !ended(pid) {
         if t0.elapsed() > timeout {
             timed_out = true;
-            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-            let _ = child.kill();
-            break child.wait().ok();
+            break;
         }
         std::thread::sleep(Duration::from_millis(10));
-    };
-    let (stdout, c1) = out.join().unwrap_or_default();
-    let (stderr, c2) = err.join().unwrap_or_default();
-    Ok(Out { code: status.and_then(|s| s.code()), stdout, stderr, cut: c1 || c2, timed_out })
+    }
+    // The leader is not reaped yet, so the group id is still ours to signal.
+    unsafe { libc::kill(-pid, libc::SIGKILL) };
+    let status = child.wait().ok();
+    let grace = Instant::now() + DRAIN_GRACE;
+    let mut closed = 0;
+    while closed < 2 && rx.recv_timeout(grace.saturating_duration_since(Instant::now())).is_ok() {
+        closed += 1;
+    }
+    let take = |b: &Buf| std::mem::take(&mut *b.lock().unwrap());
+    let ((stdout, c1), (stderr, c2)) = (take(&out), take(&err));
+    Ok(Out { code: status.and_then(|s| s.code()), stdout, stderr, cut: c1 || c2, timed_out, abandoned: closed < 2 })
 }
 
 /// One changed file.
@@ -229,6 +272,11 @@ pub struct Summary {
     pub files: Vec<FileChange>,
     /// More files changed than are listed.
     pub more_files: usize,
+    /// git's answer was too long and was cut, or the line counts could not be read: files or counts may be
+    /// missing.
+    pub incomplete: bool,
+    /// Changed files not listed because the phone can't name them safely (not UTF-8, or control characters).
+    pub skipped: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -249,6 +297,9 @@ pub struct Repo {
     pub root: PathBuf,
     git: PathBuf,
     env: Vec<(String, String)>,
+    /// Bytes kept from one read ([`READ_CAP`]; smaller in tests).
+    read_cap: usize,
+    write_timeout: Duration,
 }
 
 /// Read-only overrides: nothing configured in the repository may run code while we only look.
@@ -261,6 +312,11 @@ const READ_CONFIG: &[&str] = &[
     "color.ui=false",
     "status.showUntrackedFiles=all",
     "status.relativePaths=false",
+    // No network: a partial clone must not fetch missing objects (with GIT_NO_LAZY_FETCH, for git before 2.44),
+    // and nothing may run an ssh command or a credential helper from the repository's config.
+    "protocol.allow=never",
+    "core.sshCommand=false",
+    "credential.helper=",
 ];
 
 impl Repo {
@@ -271,7 +327,7 @@ impl Repo {
             return Err(refuse(404, "no_folder", "This session's folder isn't on this computer any more."));
         }
         let git = find_git(&env).ok_or_else(|| refuse(409, "no_git", "git isn't installed on the computer."))?;
-        let probe = Repo { root: dir.to_path_buf(), git, env };
+        let probe = Repo { root: dir.to_path_buf(), git, env, read_cap: READ_CAP, write_timeout: WRITE_TIMEOUT };
         let out = probe.read(&["rev-parse", "--show-toplevel"])?;
         let top = out.text().trim_end_matches('\n').to_string();
         if !out.ok() || top.is_empty() {
@@ -285,7 +341,7 @@ impl Repo {
         let mut cmd = Command::new(&self.git);
         cmd.current_dir(&self.root).env_clear();
         for (k, v) in &self.env {
-            if !write && matches!(k.as_str(), "LANG" | "LC_ALL" | "LC_CTYPE") {
+            if !write && (matches!(k.as_str(), "LANG" | "LC_ALL" | "LC_CTYPE") || WRITE_ONLY_ENV.contains(&k.as_str())) {
                 continue;
             }
             cmd.env(k, v);
@@ -294,7 +350,7 @@ impl Repo {
         cmd.env("GIT_LITERAL_PATHSPECS", "1");
         if !write {
             // Messages git prints ("Binary files … differ") are parsed: no translations.
-            cmd.env("LC_ALL", "C").env("GIT_OPTIONAL_LOCKS", "0");
+            cmd.env("LC_ALL", "C").env("GIT_OPTIONAL_LOCKS", "0").env("GIT_NO_LAZY_FETCH", "1");
         }
         cmd
     }
@@ -303,7 +359,7 @@ impl Repo {
     fn filter_overrides(&self) -> Result<Vec<String>, Fail> {
         let mut cmd = self.base(false);
         cmd.args(["config", "--null", "--get-regexp", r"^filter\."]);
-        let out = run(cmd, None, 1 << 20, READ_TIMEOUT).map_err(|e| refuse(500, "git", format!("git failed to start: {e}")))?;
+        let out = run(cmd, 1 << 20, READ_TIMEOUT).map_err(|e| refuse(500, "git", format!("git failed to start: {e}")))?;
         let mut names = HashSet::new();
         for entry in out.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
             let entry = String::from_utf8_lossy(entry);
@@ -331,7 +387,7 @@ impl Repo {
 
     /// A read: hardened config, hardened env, read timeout.
     fn read(&self, args: &[&str]) -> Result<Out, Fail> {
-        self.read_capped(args, READ_CAP)
+        self.read_capped(args, self.read_cap)
     }
 
     fn read_capped(&self, args: &[&str], cap: usize) -> Result<Out, Fail> {
@@ -342,18 +398,43 @@ impl Repo {
             cmd.arg("-c").arg(c);
         }
         cmd.arg("--no-optional-locks").args(args);
-        let out = run(cmd, None, cap, READ_TIMEOUT).map_err(|e| refuse(500, "git", format!("git failed to start: {e}")))?;
+        let out = run(cmd, cap, READ_TIMEOUT).map_err(|e| refuse(500, "git", format!("git failed to start: {e}")))?;
         if out.timed_out {
             return Err(refuse(504, "timeout", "git took too long."));
         }
         Ok(out)
     }
 
-    /// A write: the person's config (hooks run), the login environment, a longer timeout.
+    /// A write: the person's config (hooks run), the login environment, a longer timeout. Stopped after the
+    /// timeout: an error that says so, with what git printed and any lock file it left behind.
     fn write(&self, args: &[OsString]) -> Result<Out, Fail> {
         let mut cmd = self.base(true);
         cmd.args(args);
-        run(cmd, None, READ_CAP, WRITE_TIMEOUT).map_err(|e| refuse(500, "git", format!("git failed to start: {e}")))
+        let out = run(cmd, READ_CAP, self.write_timeout).map_err(|e| refuse(500, "git", format!("git failed to start: {e}")))?;
+        if out.timed_out {
+            let what = if args.first().is_some_and(|a| a == "push") { "The push" } else { "git" };
+            let mut f = failed("timeout", &format!("{what} took too long and was stopped."), &out);
+            if let Some(note) = self.stale_lock() {
+                f.message = format!("{} {note}", f.message);
+            }
+            return Err(f);
+        }
+        Ok(out)
+    }
+
+    /// A lock file a stopped git left behind. Never deleted here: another git may still be running on the computer.
+    fn stale_lock(&self) -> Option<String> {
+        let dir = self.read(&["rev-parse", "--absolute-git-dir"]).ok()?;
+        let lock = PathBuf::from(dir.text().trim_end_matches('\n')).join("index.lock");
+        if !lock.exists() {
+            return None;
+        }
+        let shown = lock
+            .strip_prefix(&self.root)
+            .map_or_else(|_| "index.lock in the repository's git folder".to_string(), |p| p.display().to_string());
+        Some(format!(
+            "It left {shown} behind, so git in this repository will refuse to run. If no other git is running on the computer, delete that file there."
+        ))
     }
 
     /// The tree to compare the working tree with: HEAD, or the empty tree before the first commit.
@@ -372,16 +453,29 @@ impl Repo {
 
     /// Branch, upstream, ahead/behind and the changed files (staged, unstaged, untracked) with +/- counts.
     pub fn summary(&self) -> Result<Summary, Fail> {
+        let _slot = ReadSlot::take(&self.root, READ_TIMEOUT)?;
         let out =
             self.read(&["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all", "--no-renames", "--ignore-submodules=all"])?;
         if !out.ok() {
             return Err(refuse(500, "git", format!("git status failed: {}", tail(&String::from_utf8_lossy(&out.stderr), 300))));
         }
-        let mut s = parse_status(&out.stdout);
+        let mut s = parse_status(&out.stdout, out.cut);
         let (base, initial) = self.base_tree()?;
         s.initial = initial;
-        let num = self.read(&["diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", &base, "--"])?;
-        let counts = parse_numstat(&num.stdout);
+        let num = self.read(&[
+            "diff",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=all",
+            &base,
+            "--",
+        ])?;
+        // Without counts (a partial clone's missing objects, say) the files are still listed.
+        let counts = if num.ok() { parse_numstat(&num.stdout, num.cut) } else { HashMap::new() };
+        s.incomplete |= !num.ok() || num.cut;
         let mut budget: u64 = 8 << 20;
         for f in &mut s.files {
             if f.status == "untracked" {
@@ -412,15 +506,16 @@ impl Repo {
         if !out.ok() {
             return Err(refuse(500, "git", "git status failed."));
         }
-        Ok(parse_status(&out.stdout).files.into_iter().map(|f| (f.path.clone(), f)).collect())
+        Ok(parse_status(&out.stdout, out.cut).files.into_iter().map(|f| (f.path.clone(), f)).collect())
     }
 
     /// The diff of one changed file against HEAD (an untracked file: as a new file).
     pub fn file_diff(&self, path: &str) -> Result<FileDiff, Fail> {
         safe_path(&self.root, path)?;
+        let _slot = ReadSlot::take(&self.root, READ_TIMEOUT)?;
         let changed = self.changed()?;
         let f = changed.get(path).ok_or_else(|| refuse(404, "not_changed", "That file has no changes."))?;
-        let common = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--submodule=short"];
+        let common = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--submodule=short", "--ignore-submodules=all"];
         let out = if f.status == "untracked" {
             let mut a = vec!["diff", "--no-index"];
             a.extend(common);
@@ -466,12 +561,40 @@ impl Repo {
             if changed[p].status == "conflict" {
                 return Err(refuse(409, "conflict", format!("{p} has a merge conflict; resolve it on the computer.")));
             }
+            if changed[p].staged && changed[p].unstaged {
+                return Err(refuse(
+                    409,
+                    "partly_staged",
+                    format!(
+                        "{p} has staged changes and further unstaged ones. Committing it from the phone would take both; \
+                         commit it on the computer, or leave it out."
+                    ),
+                ));
+            }
             seen.insert(p.as_str());
         }
         let _busy = Busy::take(&self.root)?;
         // New files must be known to git first; `commit --only` takes every other chosen path (modified,
         // deleted, already staged or a staged `git rm`) straight from the working tree.
         let new: Vec<&str> = seen.iter().copied().filter(|p| changed[*p].status == "untracked").collect();
+        let result = self.stage_and_commit(&new, &seen, message);
+        // A commit that did not go through leaves nothing staged that wasn't before: the new files go back to
+        // being untracked.
+        let out = match result {
+            Ok(out) => out,
+            Err(mut f) => {
+                if let Err(note) = self.unstage(&new) {
+                    f.message = format!("{} {note}", f.message);
+                }
+                return Err(f);
+            }
+        };
+        let head = self.read(&["rev-parse", "--short", "HEAD"])?.text().trim().to_string();
+        let subject = self.read(&["log", "-1", "--format=%s"])?.text().trim().to_string();
+        Ok(serde_json::json!({ "ok": true, "commit": head, "subject": subject, "output": tail(&out.combined(), MAX_OUTPUT) }))
+    }
+
+    fn stage_and_commit(&self, new: &[&str], paths: &HashSet<&str>, message: String) -> Result<Out, Fail> {
         if !new.is_empty() {
             let mut add: Vec<OsString> = ["add", "--"].iter().map(OsString::from).collect();
             add.extend(new.iter().map(OsString::from));
@@ -484,17 +607,35 @@ impl Repo {
         let mut commit: Vec<OsString> = ["commit", "--only", "-m"].iter().map(OsString::from).collect();
         commit.push(message.into());
         commit.push("--".into());
-        commit.extend(seen.iter().map(OsString::from));
+        commit.extend(paths.iter().map(OsString::from));
         let out = self.write(&commit)?;
         if !out.ok() {
             return Err(failed("commit_failed", "The commit did not go through (a hook may have stopped it).", &out));
         }
-        let head = self.read(&["rev-parse", "--short", "HEAD"])?.text().trim().to_string();
-        let subject = self.read(&["log", "-1", "--format=%s"])?.text().trim().to_string();
-        Ok(serde_json::json!({ "ok": true, "commit": head, "subject": subject, "output": tail(&out.combined(), MAX_OUTPUT) }))
+        Ok(out)
     }
 
-    /// `git push` of the current branch to its upstream: never forced, refused when detached or without one.
+    /// Take files that were untracked out of the index again. `Err`: a sentence for the person.
+    fn unstage(&self, new: &[&str]) -> Result<(), String> {
+        if new.is_empty() {
+            return Ok(());
+        }
+        let has_head = self.read(&["rev-parse", "--verify", "-q", "HEAD^{commit}"]).is_ok_and(|o| o.ok());
+        let mut args: Vec<OsString> = if has_head {
+            vec!["reset".into(), "-q".into()]
+        } else {
+            vec!["rm".into(), "--cached".into(), "-q".into(), "--ignore-unmatch".into()]
+        };
+        args.push("--".into());
+        args.extend(new.iter().map(OsString::from));
+        match self.write(&args) {
+            Ok(o) if o.ok() => Ok(()),
+            Ok(_) | Err(_) => Err("The new files it staged are still staged: check `git status` on the computer.".into()),
+        }
+    }
+
+    /// `git push` of the current branch to the same-named branch it tracks: never forced. Refused when detached,
+    /// without an upstream, when the upstream has another name, or when the branch is set to push elsewhere.
     pub fn push(&self) -> Result<serde_json::Value, Fail> {
         let head = self.read(&["symbolic-ref", "-q", "HEAD"])?;
         let full = head.text().trim().to_string();
@@ -517,12 +658,30 @@ impl Repo {
         if remote == "." || remote.starts_with('-') || !merge.starts_with("refs/heads/") || merge.contains(':') {
             return Err(refuse(409, "no_upstream", format!("{branch}'s upstream isn't a branch on a remote; push from the computer.")));
         }
+        // What plain `git push` does (push.default=simple): only to a branch of the same name.
+        if merge != full {
+            let other = merge.trim_start_matches("refs/heads/");
+            return Err(refuse(
+                409,
+                "upstream_name",
+                format!("{branch} tracks {remote}/{other}, a branch with another name; push from the computer."),
+            ));
+        }
+        // A branch set to push somewhere else than it pulls from (a fork): left to the computer.
+        let mut push_to = cfg(format!("branch.{branch}.pushRemote"))?;
+        if push_to.is_empty() {
+            push_to = cfg("remote.pushDefault".into())?;
+        }
+        if !push_to.is_empty() && push_to != remote {
+            return Err(refuse(
+                409,
+                "push_remote",
+                format!("{branch} is set to push to {push_to}, not to its upstream on {remote}; push from the computer."),
+            ));
+        }
         let _busy = Busy::take(&self.root)?;
         let args: Vec<OsString> = vec!["push".into(), "--porcelain".into(), remote.clone().into(), format!("{full}:{merge}").into()];
         let out = self.write(&args)?;
-        if out.timed_out {
-            return Err(failed("push_failed", "The push took too long and was stopped.", &out));
-        }
         if !out.ok() {
             return Err(failed("push_failed", "The push did not go through.", &out));
         }
@@ -574,11 +733,54 @@ impl Drop for Busy {
     }
 }
 
-/// A path from the phone: relative, plain components only, not into `.git`, and no symlinked folder on the way
-/// (so it can't lead outside the repository).
+/// One of [`MAX_READERS`] places for git reads in a repository: many phones (or a phone refreshing fast) can't
+/// start an unbounded number of git processes on one repository.
+struct ReadSlot(PathBuf);
+
+impl ReadSlot {
+    fn slots() -> &'static (Mutex<HashMap<PathBuf, usize>>, Condvar) {
+        static S: OnceLock<(Mutex<HashMap<PathBuf, usize>>, Condvar)> = OnceLock::new();
+        S.get_or_init(Default::default)
+    }
+    /// Wait up to `wait` for a place.
+    fn take(root: &Path, wait: Duration) -> Result<ReadSlot, Fail> {
+        let (m, cv) = Self::slots();
+        let end = Instant::now() + wait;
+        let mut map = m.lock().unwrap();
+        loop {
+            let n = map.entry(root.to_path_buf()).or_default();
+            if *n < MAX_READERS {
+                *n += 1;
+                return Ok(ReadSlot(root.to_path_buf()));
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(refuse(503, "busy", "git is busy reading this repository; try again in a moment."));
+            }
+            map = cv.wait_timeout(map, left).unwrap().0;
+        }
+    }
+}
+
+impl Drop for ReadSlot {
+    fn drop(&mut self) {
+        let (m, cv) = Self::slots();
+        let mut map = m.lock().unwrap();
+        if let Some(n) = map.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.0);
+            }
+        }
+        cv.notify_all();
+    }
+}
+
+/// A path from the phone: relative, plain components only, no control characters, not into `.git`, and no
+/// symlinked folder on the way (so it can't lead outside the repository).
 pub fn safe_path(root: &Path, rel: &str) -> Result<PathBuf, Fail> {
     let bad = || refuse(400, "bad_path", "That path is not inside the repository.");
-    if rel.is_empty() || rel.len() > 4096 || rel.contains('\0') || rel.contains('\\') {
+    if rel.is_empty() || rel.len() > 4096 || rel.contains('\\') || rel.chars().any(char::is_control) {
         return Err(bad());
     }
     let p = Path::new(rel);
@@ -670,13 +872,25 @@ fn status_word(x: u8, y: u8) -> &'static str {
     }
 }
 
-/// `git status --porcelain=v2 -z [--branch]`.
-pub fn parse_status(raw: &[u8]) -> Summary {
-    let mut s = Summary::default();
-    let mut it = raw.split(|&b| b == 0).filter(|e| !e.is_empty()).map(|e| String::from_utf8_lossy(e).into_owned());
+/// The complete NUL-terminated records of a `-z` output; when it was `cut`, the partial last one is dropped.
+fn records(raw: &[u8], cut: bool) -> impl Iterator<Item = &[u8]> {
+    let whole = if cut { raw.iter().rposition(|&b| b == 0).map_or(&raw[..0], |i| &raw[..=i]) } else { raw };
+    whole.split(|&b| b == 0).filter(|e| !e.is_empty())
+}
+
+/// A path the phone can be given and send back as-is: UTF-8 without control characters.
+fn phone_path(b: &[u8]) -> Option<&str> {
+    std::str::from_utf8(b).ok().filter(|p| !p.is_empty() && !p.chars().any(char::is_control))
+}
+
+/// `git status --porcelain=v2 -z [--branch]`. `cut`: the output was cut at the cap (the summary says so).
+pub fn parse_status(raw: &[u8], cut: bool) -> Summary {
+    let mut s = Summary { incomplete: cut, ..Summary::default() };
+    let mut it = records(raw, cut);
     while let Some(e) = it.next() {
-        if let Some(h) = e.strip_prefix("# ") {
-            let (k, v) = h.split_once(' ').unwrap_or((h, ""));
+        if let Some(h) = e.strip_prefix(b"# ") {
+            let h = String::from_utf8_lossy(h);
+            let (k, v) = h.split_once(' ').unwrap_or((&h, ""));
             match k {
                 "branch.head" if v == "(detached)" => s.detached = true,
                 "branch.head" => s.branch = v.to_string(),
@@ -695,27 +909,31 @@ pub fn parse_status(raw: &[u8]) -> Summary {
             }
             continue;
         }
-        let kind = e.as_bytes()[0];
+        let kind = e[0];
+        // Fields before the path are ASCII; the path is the rest of the record, any bytes.
+        let field = |n: usize| -> (&[u8], Option<&[u8]>) {
+            let mut f = e.splitn(n, |&b| b == b' ');
+            let xy = f.nth(1).unwrap_or(b"..");
+            (xy, f.nth(n - 3))
+        };
         let (xy, path) = match kind {
-            b'1' => {
-                let f: Vec<&str> = e.splitn(9, ' ').collect();
-                (f.get(1).copied().unwrap_or(".."), f.get(8).copied())
-            }
+            b'1' => field(9),
             b'2' => {
-                let f: Vec<&str> = e.splitn(10, ' ').collect();
-                let _orig = it.next();
-                (f.get(1).copied().unwrap_or(".."), f.get(9).copied())
+                if it.next().is_none() {
+                    continue; // its original path was cut off
+                }
+                field(10)
             }
-            b'u' => {
-                let f: Vec<&str> = e.splitn(11, ' ').collect();
-                (f.get(1).copied().unwrap_or(".."), f.get(10).copied())
-            }
-            b'?' => ("??", e.get(2..)),
+            b'u' => field(11),
+            b'?' => (&b"??"[..], e.get(2..)),
             _ => continue,
         };
         let Some(path) = path.filter(|p| !p.is_empty()) else { continue };
-        let b = xy.as_bytes();
-        let (x, y) = (b.first().copied().unwrap_or(b'.'), b.get(1).copied().unwrap_or(b'.'));
+        let Some(path) = phone_path(path) else {
+            s.skipped += 1;
+            continue;
+        };
+        let (x, y) = (xy.first().copied().unwrap_or(b'.'), xy.get(1).copied().unwrap_or(b'.'));
         let status = match kind {
             b'?' => "untracked",
             b'u' => "conflict",
@@ -734,15 +952,16 @@ pub fn parse_status(raw: &[u8]) -> Summary {
     s
 }
 
-/// `git diff --numstat -z`: path → Some((added, removed)), None for binary.
-pub fn parse_numstat(raw: &[u8]) -> HashMap<String, Option<(u64, u64)>> {
+/// `git diff --numstat -z`: path → Some((added, removed)), None for binary. `cut`: drop the partial last record.
+pub fn parse_numstat(raw: &[u8], cut: bool) -> HashMap<String, Option<(u64, u64)>> {
     let mut m = HashMap::new();
-    for e in raw.split(|&b| b == 0).filter(|e| !e.is_empty()) {
-        let e = String::from_utf8_lossy(e);
-        let mut f = e.splitn(3, '\t');
+    for e in records(raw, cut) {
+        let mut f = e.splitn(3, |&b| b == b'\t');
         let (Some(a), Some(r), Some(p)) = (f.next(), f.next(), f.next()) else { continue };
-        let v = match (a.parse(), r.parse()) {
-            (Ok(a), Ok(r)) => Some((a, r)),
+        let Some(p) = phone_path(p) else { continue };
+        let num = |b: &[u8]| std::str::from_utf8(b).ok().and_then(|t| t.parse::<u64>().ok());
+        let v = match (num(a), num(r)) {
+            (Some(a), Some(r)) => Some((a, r)),
             _ => None,
         };
         m.insert(p.to_string(), v);
@@ -1049,11 +1268,11 @@ pub(crate) mod tests {
         let mut c = Command::new("/bin/sh");
         c.args(["-c", "sleep 30 & sleep 30"]);
         let t0 = Instant::now();
-        let o = run(c, None, 100, Duration::from_millis(300)).unwrap();
+        let o = run(c, 100, Duration::from_millis(300)).unwrap();
         assert!(o.timed_out && t0.elapsed() < Duration::from_secs(5));
         let mut c = Command::new("/bin/sh");
         c.args(["-c", "yes | head -c 100000"]);
-        let o = run(c, None, 1000, READ_TIMEOUT).unwrap();
+        let o = run(c, 1000, READ_TIMEOUT).unwrap();
         assert!(o.ok() && o.cut && o.stdout.len() == 1000);
         assert!(tail(&"é".repeat(100), 51).starts_with("[… earlier output cut]\n"));
     }
@@ -1063,9 +1282,222 @@ pub(crate) mod tests {
         let raw = b"# branch.oid abc\0# branch.head topic\0# branch.upstream origin/topic\0# branch.ab +3 -2\0\
 1 .M N... 100644 100644 100644 h1 h2 sp ace.txt\0u UU N... 100644 100644 100644 100644 h1 h2 h3 c.txt\0\
 2 R. N... 100644 100644 100644 h1 h2 R100 new.txt\0old.txt\0? un.txt\0";
-        let s = parse_status(raw);
+        let s = parse_status(raw, false);
         assert_eq!((s.branch.as_str(), s.upstream.as_str(), s.ahead, s.behind), ("topic", "origin/topic", 3, 2));
         let p: Vec<_> = s.files.iter().map(|f| (f.path.as_str(), f.status)).collect();
         assert_eq!(p, [("sp ace.txt", "modified"), ("c.txt", "conflict"), ("new.txt", "modified"), ("un.txt", "untracked")]);
+    }
+
+    /// A clone made with `--filter=blob:none --no-checkout` whose remote is now an ssh URL: any lazy fetch of a
+    /// missing blob would run `core.sshCommand` (and could ask a credential helper).
+    #[test]
+    fn reads_never_fetch_a_partial_clones_missing_objects() {
+        let t = TestRepo::seeded();
+        t.git(&["config", "uploadpack.allowFilter", "true"]);
+        let clone = t.dir.path().join("clone");
+        let url = format!("file://{}", t.root().display());
+        t.git_in(t.dir.path(), &["clone", "-q", "--no-checkout", "--filter=blob:none", &url, clone.to_str().unwrap()]);
+        t.git_in(&clone, &["reset", "-q"]); // the index knows HEAD's files; their contents were never downloaded
+        let marker = t.dir.path().join("ran");
+        let m = marker.display();
+        t.git_in(&clone, &["remote", "set-url", "origin", "ssh://git@example.invalid/app.git"]);
+        t.git_in(&clone, &["config", "core.sshCommand", &format!("touch '{m}'; false")]);
+        t.git_in(&clone, &["config", "credential.helper", &format!("!touch '{m}'; true")]);
+        fs::write(clone.join("a.txt"), "changed\n").unwrap();
+        let mut env = t.env.clone();
+        env.push(("GIT_SSH_COMMAND".into(), format!("touch '{m}'; false")));
+        let r = Repo::open(&clone.display().to_string(), env).unwrap();
+        let s = r.summary().unwrap();
+        assert!(!marker.exists(), "a read tried to fetch");
+        let f = by_path(&s);
+        assert_eq!((f["a.txt"].status, f["gone.txt"].status), ("modified", "deleted"), "still listed: {f:?}");
+        assert!(s.incomplete, "the counts could not be read, and the summary says so");
+        assert!(r.file_diff("a.txt").is_err());
+        assert!(!marker.exists(), "a diff tried to fetch");
+    }
+
+    #[test]
+    fn reads_never_run_a_submodules_filters() {
+        let t = TestRepo::seeded();
+        let lib = t.dir.path().join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        t.git_in(&lib, &["init", "-q", "-b", "main"]);
+        fs::write(lib.join("x.txt"), "x\n").unwrap();
+        t.git_in(&lib, &["add", "x.txt"]);
+        t.git_in(&lib, &["-c", "user.name=alice", "-c", "user.email=alice@example.com", "commit", "-q", "-m", "x"]);
+        t.git(&["-c", "protocol.file.allow=always", "submodule", "add", "-q", lib.to_str().unwrap(), "sub"]);
+        t.git(&["commit", "-q", "-m", "sub"]);
+        t.git(&["config", "-f", ".gitmodules", "submodule.sub.ignore", "none"]);
+        t.git(&["config", "submodule.sub.ignore", "none"]);
+        let marker = t.dir.path().join("ran");
+        let sub = t.root().join("sub");
+        t.git_in(&sub, &["config", "filter.evil.clean", &format!("touch '{}'; cat", marker.display())]);
+        fs::write(sub.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+        // Same size as before: only hashing the content (through the filter) can tell whether it changed.
+        fs::write(sub.join("x.txt"), "y\n").unwrap();
+        t.write("a.txt", "changed\n");
+        let r = t.repo();
+        assert!(by_path(&r.summary().unwrap()).contains_key("a.txt"));
+        assert!(r.file_diff("a.txt").unwrap().diff.contains("+changed"));
+        assert!(!marker.exists(), "a read ran the submodule's clean filter");
+    }
+
+    #[test]
+    fn push_only_to_the_same_named_branch_where_it_pushes() {
+        let t = TestRepo::seeded();
+        let bare = t.with_remote();
+        let main_on_remote = || t.git_in(&bare, &["rev-parse", "main"]);
+        let before = main_on_remote();
+        t.git(&["checkout", "-q", "-b", "topic"]);
+        t.git(&["branch", "-q", "--set-upstream-to=origin/main"]);
+        t.write("a.txt", "on topic\n");
+        t.repo().commit(&["a.txt".into()], "topic work").unwrap();
+        let e = t.repo().push().unwrap_err();
+        assert_eq!(e.code, "upstream_name", "{e:?}");
+        assert!(e.message.contains("origin/main"), "{}", e.message);
+        assert_eq!(main_on_remote(), before, "topic never lands on main");
+
+        t.git(&["checkout", "-q", "main"]);
+        t.git(&["merge", "-q", "--ff-only", "topic"]);
+        let fork = t.dir.path().join("fork.git");
+        t.git_in(t.dir.path(), &["init", "-q", "--bare", "-b", "main", fork.to_str().unwrap()]);
+        t.git(&["remote", "add", "fork", fork.to_str().unwrap()]);
+        t.git(&["config", "branch.main.pushRemote", "fork"]);
+        assert_eq!(t.repo().push().unwrap_err().code, "push_remote");
+        t.git(&["config", "--unset", "branch.main.pushRemote"]);
+        t.git(&["config", "remote.pushDefault", "fork"]);
+        assert_eq!(t.repo().push().unwrap_err().code, "push_remote");
+        assert_eq!(main_on_remote(), before);
+        t.git(&["config", "remote.pushDefault", "origin"]);
+        t.repo().push().unwrap();
+        assert_eq!(main_on_remote(), t.git(&["rev-parse", "HEAD"]));
+    }
+
+    #[test]
+    fn run_never_hangs_on_a_background_process_holding_its_output() {
+        // Left in the command's process group: killed as soon as the command ends.
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "echo started; sleep 30 & exit 0"]);
+        let t0 = Instant::now();
+        let o = run(c, 1000, READ_TIMEOUT).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        assert!(o.ok() && !o.abandoned && o.text() == "started\n", "{o:?}");
+        // Gone into its own session (out of reach): its pipe is given up after the grace period.
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "echo started; perl -e 'use POSIX; POSIX::setsid(); sleep 20' & sleep 1; exit 0"]);
+        let t0 = Instant::now();
+        let o = run(c, 1000, READ_TIMEOUT).unwrap();
+        assert!(t0.elapsed() < DRAIN_GRACE + Duration::from_secs(3), "{:?}", t0.elapsed());
+        assert!(o.ok() && o.abandoned && o.text() == "started\n", "{o:?}");
+    }
+
+    #[test]
+    fn a_hook_leaving_a_background_job_does_not_hang_the_commit() {
+        let t = TestRepo::seeded();
+        t.hook("pre-commit", "#!/bin/sh\necho checking\nsleep 30 &\nexit 0\n");
+        t.write("a.txt", "x\n");
+        let t0 = Instant::now();
+        t.repo().commit(&["a.txt".into()], "quick").unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn a_stopped_commit_reports_the_lock_it_left_and_unstages_new_files() {
+        let t = TestRepo::seeded();
+        t.hook("pre-commit", "#!/bin/sh\necho 'slow check' >&2\nsleep 30\n");
+        t.write("a.txt", "x\n");
+        t.write("new.txt", "n\n");
+        let mut r = t.repo();
+        r.write_timeout = Duration::from_secs(4);
+        let e = r.commit(&["a.txt".into(), "new.txt".into()], "slow").unwrap_err();
+        assert_eq!(e.code, "timeout", "{e:?}");
+        assert!(e.output.contains("slow check"), "{e:?}");
+        let lock = t.root().join(".git/index.lock");
+        assert!(lock.exists(), "git was killed holding the index lock");
+        assert!(e.message.contains(".git/index.lock") && e.message.contains("delete that file"), "{}", e.message);
+        assert!(e.message.contains("still staged"), "unstaging could not run either: {}", e.message);
+        assert!(lock.exists(), "never deleted for the person");
+    }
+
+    #[test]
+    fn a_failed_commit_leaves_new_files_untracked() {
+        for initial in [false, true] {
+            let t = if initial { TestRepo::new() } else { TestRepo::seeded() };
+            t.hook("pre-commit", "#!/bin/sh\necho no >&2\nexit 1\n");
+            t.write("a.txt", "x\n");
+            t.write("new.txt", "n\n");
+            let chosen = if initial { vec!["new.txt".to_string()] } else { vec!["a.txt".into(), "new.txt".into()] };
+            let e = t.repo().commit(&chosen, "no").unwrap_err();
+            assert_eq!(e.code, "commit_failed");
+            let f = by_path(&t.repo().summary().unwrap());
+            assert_eq!((f["new.txt"].status, f["new.txt"].staged), ("untracked", false), "initial={initial}: {f:?}");
+            if !initial {
+                assert!(!f["a.txt"].staged);
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_with_staged_and_unstaged_changes_is_refused() {
+        let t = TestRepo::seeded();
+        t.write("a.txt", "staged\n");
+        t.git(&["add", "a.txt"]);
+        t.write("a.txt", "staged\nand more\n");
+        let before = t.git(&["rev-parse", "HEAD"]);
+        let e = t.repo().commit(&["a.txt".into()], "both").unwrap_err();
+        assert_eq!((e.status, e.code), (409, "partly_staged"));
+        assert!(e.message.starts_with("a.txt has staged changes and further unstaged ones"), "{}", e.message);
+        assert_eq!(t.git(&["rev-parse", "HEAD"]), before);
+        assert_eq!(t.git(&["diff", "--cached", "--name-only"]), "a.txt\n", "the index is as it was");
+    }
+
+    #[test]
+    fn cut_output_drops_the_partial_record_and_says_so() {
+        let t = TestRepo::seeded();
+        for i in 0..30 {
+            t.write(&format!("file-{i:02}-{}.txt", "x".repeat(40)), "n\n");
+        }
+        let mut r = t.repo();
+        r.read_cap = 700;
+        let s = r.summary().unwrap();
+        assert!(s.incomplete);
+        assert!(!s.files.is_empty() && s.files.len() < 30, "{}", s.files.len());
+        for f in &s.files {
+            assert!(t.root().join(&f.path).exists(), "a cut-off name was listed: {}", f.path);
+        }
+        assert!(!t.repo().summary().unwrap().incomplete, "the full answer is complete");
+
+        let s = parse_status(b"? one.txt\0? tw", true);
+        assert_eq!((s.files.len(), s.incomplete), (1, true));
+        assert_eq!(parse_numstat(b"1\t0\tone.txt\x002\t0\ttw", true).len(), 1);
+    }
+
+    #[test]
+    fn names_the_phone_cannot_use_are_skipped_and_counted() {
+        let s = parse_status(
+            b"? bad\xff.txt\0? esc\x1b[31m.txt\0? new\nline.txt\x001 .M N... 100644 100644 100644 h1 h2 ok \xc3\xa9.txt\0",
+            false,
+        );
+        let p: Vec<_> = s.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!((p, s.skipped), (vec!["ok é.txt"], 3));
+        let t = TestRepo::seeded();
+        for p in ["a\nb.txt", "esc\u{1b}[31m.txt", "tab\there.txt", "del\u{7f}.txt"] {
+            assert_eq!(safe_path(&t.root(), p).unwrap_err().code, "bad_path", "{p:?}");
+        }
+    }
+
+    #[test]
+    fn read_slots_limit_git_reads_per_repository() {
+        let root = Path::new("/kl-test-read-slots");
+        let a = ReadSlot::take(root, Duration::ZERO).unwrap();
+        let _b = ReadSlot::take(root, Duration::ZERO).unwrap();
+        assert!(ReadSlot::take(Path::new("/kl-test-other-repo"), Duration::ZERO).is_ok(), "per repository");
+        let t0 = Instant::now();
+        assert_eq!(ReadSlot::take(root, Duration::from_millis(100)).err().unwrap().code, "busy");
+        assert!(t0.elapsed() >= Duration::from_millis(100));
+        let waiter = std::thread::spawn(move || ReadSlot::take(root, Duration::from_secs(5)).map(|_| ()));
+        std::thread::sleep(Duration::from_millis(50));
+        drop(a);
+        assert!(waiter.join().unwrap().is_ok(), "a freed place goes to the one waiting");
     }
 }
