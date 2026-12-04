@@ -66,6 +66,9 @@ let jar = new CookieJar();
 // `pushMock.status` and counts what it got; the payload is encrypted, tests/e2e/push.sh decrypts it.
 const pushMock = { status: 201, got: 0 };
 const pushServer = http.createServer((req, res) => { req.resume(); req.on('end', () => { pushMock.got++; res.writeHead(pushMock.status).end(); }); });
+// Node closes idle keep-alive connections after 5 s by default. Tests that wait ~5 s between pushes (the test-notification
+// limit) would then race the server's pooled connection being closed and see "could not reach the push service".
+pushServer.keepAliveTimeout = 60000;
 await new Promise(r => pushServer.listen(0, '127.0.0.1', r));
 const PUSH_ORIGIN = `http://127.0.0.1:${pushServer.address().port}`;
 const uaKey = crypto.createECDH('prime256v1'); uaKey.generateKeys();
