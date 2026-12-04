@@ -2,3 +2,4 @@
 install
 upgrade
 release-config
+remote-foreground

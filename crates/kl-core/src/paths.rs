@@ -37,6 +37,7 @@ impl Paths {
         fs::create_dir_all(&self.data)?;
         set_mode(&self.data, 0o700)?;
         fs::create_dir_all(self.logs())?;
+        set_mode(&self.logs(), 0o700)?;
         Ok(())
     }
 
@@ -132,8 +133,14 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&p.data).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o700);
+            let mode = |d: &Path| fs::metadata(d).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&p.data), 0o700);
+            assert_eq!(mode(&p.logs()), 0o700, "service logs can hold session titles and device ids");
+            // An existing folder made with a loose umask is tightened.
+            set_mode(&p.logs(), 0o755).unwrap();
+            set_mode(&p.data, 0o755).unwrap();
+            p.ensure().unwrap();
+            assert_eq!((mode(&p.data), mode(&p.logs())), (0o700, 0o700));
         }
         assert!(p.logs().is_dir());
     }

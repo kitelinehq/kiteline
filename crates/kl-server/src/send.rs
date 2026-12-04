@@ -71,14 +71,78 @@ fn live_target(s: &Session) -> Result<(i32, String), Refused> {
     let (Some(pid), Some(start)) = (s.pid, s.pid_start) else {
         return Err(refuse(409, "not_running", "Can't find the agent process for this session."));
     };
-    let p = kl_platform::proc_info(pid).filter(|p| p.start == start).ok_or_else(|| refuse(409, "gone", "The agent process has exited."))?;
+    let procs = kl_platform::processes();
+    let p = procs.iter().find(|p| p.pid == pid && p.start == start).ok_or_else(|| refuse(409, "gone", "The agent process has exited."))?;
     if p.tty.is_empty() {
         return Err(refuse(409, "no_terminal", "This agent has no terminal (started in the background)."));
+    }
+    match remote_reason(&procs, p) {
+        Some(Remote::Foreground(r)) => {
+            return Err(refuse(
+                409,
+                "remote",
+                format!(
+                    "`{r}` is in the foreground of this terminal and reaches another machine or a container. Kiteline never types into it."
+                ),
+            ))
+        }
+        Some(Remote::Inside(r)) => {
+            return Err(refuse(
+                409,
+                "remote",
+                format!("This agent runs inside `{r}`, so its terminal is not on this computer. Kiteline never types into it."),
+            ))
+        }
+        None => {}
     }
     if !p.foreground {
         return Err(refuse(409, "not_foreground", "The agent is not in the foreground of its terminal (is a command running in it?)."));
     }
-    Ok((pid, p.tty))
+    Ok((pid, p.tty.clone()))
+}
+
+/// The terminal leads off this machine: typing would land somewhere we can't see.
+#[derive(Debug, PartialEq)]
+pub enum Remote {
+    /// A remote/container client is in the foreground of the agent's terminal.
+    Foreground(String),
+    /// The agent itself runs under one (a container's tty is not ours).
+    Inside(String),
+}
+
+/// `ssh`, `mosh`, `docker exec`, `kubectl exec`… or a container runtime shim.
+pub fn remote_program(p: &kl_platform::ProcInfo) -> Option<String> {
+    let base = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
+    let name = p.argv.first().map(|a| base(a)).filter(|n| !n.is_empty()).unwrap_or_else(|| base(&p.comm));
+    let has = |words: &[&str]| p.argv.iter().skip(1).any(|a| words.contains(&a.as_str()));
+    match name.as_str() {
+        "ssh" | "mosh" | "mosh-client" | "autossh" | "et" | "telnet" | "rlogin" | "rsh" => Some(name),
+        "docker" | "podman" | "nerdctl" | "lxc" | "incus" if has(&["exec", "attach", "run", "shell"]) => Some(format!("{name} exec")),
+        "kubectl" | "oc" if has(&["exec", "attach", "debug", "run"]) => Some(format!("{name} exec")),
+        "vagrant" if has(&["ssh"]) => Some("vagrant ssh".into()),
+        n if n.starts_with("containerd-shim") || n == "conmon" => Some("a container".into()),
+        _ => None,
+    }
+}
+
+/// Is typing into `agent`'s terminal going off this machine? Checks the terminal's foreground
+/// processes and the agent's ancestors.
+pub fn remote_reason(procs: &[kl_platform::ProcInfo], agent: &kl_platform::ProcInfo) -> Option<Remote> {
+    if let Some(r) = procs.iter().filter(|q| q.pid != agent.pid && q.foreground && q.tty == agent.tty).find_map(remote_program) {
+        return Some(Remote::Foreground(r));
+    }
+    let mut ppid = agent.ppid;
+    for _ in 0..64 {
+        if ppid <= 1 {
+            break;
+        }
+        let Some(q) = procs.iter().find(|q| q.pid == ppid) else { break };
+        if let Some(r) = remote_program(q) {
+            return Some(Remote::Inside(r));
+        }
+        ppid = q.ppid;
+    }
+    None
 }
 
 fn surface_for(tty: &str) -> Result<Surface, Refused> {
@@ -238,6 +302,66 @@ mod tests {
         assert!(!valid_delivery_id("short"));
         assert!(!valid_delivery_id("has space here"));
         assert_eq!(norm("  fix\n the   bug "), "fix the bug");
+    }
+
+    fn proc(pid: i32, ppid: i32, argv: &[&str], tty: &str, fg: bool) -> kl_platform::ProcInfo {
+        kl_platform::ProcInfo {
+            pid,
+            ppid,
+            comm: argv[0].rsplit('/').next().unwrap().chars().take(15).collect(),
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            tty: tty.into(),
+            foreground: fg,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn remote_foreground_and_containers_are_never_typed_into() {
+        let tmux = proc(10, 1, &["tmux"], "", false);
+        let shell = proc(11, 10, &["-zsh"], "pts/3", false);
+        let agent = proc(12, 11, &["node", "/usr/bin/claude"], "pts/3", false);
+        let base = vec![tmux.clone(), shell.clone(), agent.clone()];
+        assert_eq!(remote_reason(&base, &agent), None, "plain tmux pane");
+        for (argv, want) in [
+            (&["ssh", "box.example.com"][..], "ssh"),
+            (&["/usr/bin/ssh", "-t", "box"][..], "ssh"),
+            (&["mosh-client", "-#", "box"][..], "mosh-client"),
+            (&["mosh", "box"][..], "mosh"),
+            (&["autossh", "box"][..], "autossh"),
+            (&["et", "box"][..], "et"),
+            (&["docker", "exec", "-it", "web", "bash"][..], "docker exec"),
+            (&["docker", "run", "-it", "ubuntu"][..], "docker exec"),
+            (&["podman", "exec", "-it", "c", "sh"][..], "podman exec"),
+            (&["kubectl", "exec", "-it", "pod", "--", "sh"][..], "kubectl exec"),
+            (&["kubectl", "-n", "x", "attach", "pod"][..], "kubectl exec"),
+            (&["vagrant", "ssh"][..], "vagrant ssh"),
+        ] {
+            let mut procs = base.clone();
+            procs.push(proc(20, 11, argv, "pts/3", true));
+            assert_eq!(remote_reason(&procs, &agent), Some(Remote::Foreground(want.into())), "{argv:?}");
+            // In the background, or on another terminal, it does not matter.
+            procs.last_mut().unwrap().foreground = false;
+            assert_eq!(remote_reason(&procs, &agent), None, "{argv:?} in the background");
+            procs.last_mut().unwrap().foreground = true;
+            procs.last_mut().unwrap().tty = "pts/4".into();
+            assert_eq!(remote_reason(&procs, &agent), None, "{argv:?} on another terminal");
+        }
+        for argv in [&["docker", "logs", "-f", "web"][..], &["kubectl", "get", "pods"][..], &["vim", "ssh"][..], &["sshd"][..]] {
+            let mut procs = base.clone();
+            procs.push(proc(20, 11, argv, "pts/3", true));
+            assert_eq!(remote_reason(&procs, &agent), None, "{argv:?} is local");
+        }
+        // The agent inside a container (Linux shows its processes; its pts/N is the container's).
+        let shim = proc(5, 1, &["/usr/bin/containerd-shim-runc-v2", "-namespace", "moby"], "", false);
+        let inner = proc(12, 6, &["claude"], "pts/0", true);
+        let procs = vec![shim, proc(6, 5, &["bash"], "pts/0", false), inner.clone()];
+        assert_eq!(remote_reason(&procs, &inner), Some(Remote::Inside("a container".into())));
+        let conmon = vec![proc(5, 1, &["conmon"], "", false), proc(6, 5, &["sh"], "pts/0", false), inner.clone()];
+        assert_eq!(remote_reason(&conmon, &inner), Some(Remote::Inside("a container".into())));
+        // A parent loop cannot hang the check.
+        let looped = vec![proc(6, 7, &["a"], "", false), proc(7, 6, &["b"], "", false), proc(12, 6, &["claude"], "pts/0", true)];
+        assert_eq!(remote_reason(&looped, &looped[2]), None);
     }
 
     #[test]

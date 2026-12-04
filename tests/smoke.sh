@@ -71,6 +71,16 @@ kill -0 $HOOK 2>/dev/null && pass "hook still waiting after the refused answer" 
 for _ in $(seq 50); do kill -0 $HOOK 2>/dev/null || break; sleep 0.1; done
 grep -q '"behavior":"allow"' "$ROOT/hook.out" && pass "kl hook printed the phone's answer" || fail "hook output: $(cat "$ROOT/hook.out")"
 
+# Secrets at rest: every file Kiteline wrote is 0600, every folder 0700 (config.toml here is the test's own).
+perm(){ stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
+for f in settings.json devices.json pairing.json devices.lock push-vapid.key runtime.json tls/key.pem; do
+  [ -f "$KITELINE_HOME/$f" ] || fail "$f missing"
+done
+loose=$(find "$KITELINE_HOME" -type f ! -path "$KITELINE_HOME/config.toml" | while read -r f; do [ "$(perm "$f")" = 600 ] || echo "$f $(perm "$f")"; done)
+[ -z "$loose" ] && pass "data files 0600 ($(find "$KITELINE_HOME" -type f | wc -l | tr -d ' ') files)" || fail "not 0600: $loose"
+loose=$(find "$KITELINE_HOME" -type d | while read -r d; do [ "$(perm "$d")" = 700 ] || echo "$d $(perm "$d")"; done)
+[ -z "$loose" ] && pass "data folders 0700" || fail "not 0700: $loose"
+
 "$KL" status | grep -q "is running" && pass "kl status sees the server" || fail "kl status"
 kill -TERM $SRV; for _ in $(seq 30); do kill -0 $SRV 2>/dev/null || break; sleep 0.1; done
 kill -0 $SRV 2>/dev/null && { fail "still running after SIGTERM"; kill -9 $SRV; } || pass "clean shutdown on SIGTERM"
