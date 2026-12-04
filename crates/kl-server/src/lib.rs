@@ -7,6 +7,7 @@ pub mod api;
 pub mod auth;
 pub mod codex;
 pub mod hooks;
+pub mod newsession;
 pub mod push;
 pub mod security;
 pub mod send;
@@ -32,7 +33,8 @@ pub fn router(app: Arc<App>, https: bool) -> Router {
         .route("/api/auth/status", get(api::auth_status))
         .route("/api/auth", post(api::sign_in))
         .route("/api/auth/logout", post(api::sign_out))
-        .route("/api/sessions", get(api::sessions))
+        .route("/api/sessions", get(api::sessions).post(api::new_session))
+        .route("/api/folders", get(api::folders))
         .route("/api/sessions/{id}", get(api::session_detail))
         .route("/api/sessions/{id}/send", post(api::send))
         .route("/api/sessions/{id}/screen", get(api::screen))

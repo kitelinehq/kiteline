@@ -43,6 +43,8 @@ pub struct App {
     pub push: crate::push::Push,
     /// Host names requests may carry (DNS-rebinding defence); `serve` adds the Tailscale/tunnel names.
     pub hosts: crate::security::Hosts,
+    /// Agent programs and the start limit for new sessions from the phone.
+    pub launcher: crate::newsession::Launcher,
 }
 
 pub fn version_of<T: serde::Serialize>(value: &T) -> String {
@@ -71,6 +73,7 @@ impl App {
             wake: Notify::new(),
             deliveries: Default::default(),
             codex: Default::default(),
+            launcher: crate::newsession::Launcher::from_env(),
         })
     }
 

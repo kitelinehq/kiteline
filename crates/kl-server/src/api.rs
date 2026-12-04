@@ -274,6 +274,47 @@ pub async fn take_over(State(app): State<AppState>, Authed(me): Authed, Path(id)
     }
 }
 
+#[derive(Deserialize)]
+pub struct NewSessionBody {
+    agent: String,
+    folder: String,
+    #[serde(default)]
+    prompt: Option<String>,
+}
+
+/// Start an agent in a new tmux session (see `newsession`). 201 `{id, tmux, attach, prompt?}`.
+pub async fn new_session(State(app): State<AppState>, Authed(me): Authed, Json(body): Json<NewSessionBody>) -> Response {
+    tracing::info!(device = %me.id, agent = %body.agent, "new session requested from phone");
+    match crate::newsession::start(app, &body.agent, &body.folder, body.prompt.as_deref()).await {
+        Ok(v) => {
+            tracing::info!(device = %me.id, session = %v["id"].as_str().unwrap_or_default(), "new session started from phone");
+            (StatusCode::CREATED, Json(v)).into_response()
+        }
+        Err(r) => {
+            tracing::warn!(device = %me.id, code = r.code, "new session refused: {}", r.message);
+            refused(r)
+        }
+    }
+}
+
+/// For the New session sheet: recent project folders and the agents installed here.
+pub async fn folders(State(app): State<AppState>, Authed(_): Authed) -> Response {
+    let a2 = app.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let roots = crate::newsession::allowed_roots(&a2.paths.home, &a2.config);
+        let sessions = a2.snapshot.read().unwrap().sessions.clone();
+        let folders = crate::newsession::recent_folders(&sessions, &a2.paths.home, &roots);
+        let agents: Vec<Value> =
+            a2.launcher.installed().into_iter().map(|a| json!({ "id": a.id(), "name": a.harness().display_name() })).collect();
+        json!({ "folders": folders, "agents": agents })
+    })
+    .await;
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "folders failed"),
+    }
+}
+
 pub async fn approvals(State(app): State<AppState>, Authed(_): Authed) -> Json<Value> {
     let list = app.hub.list();
     Json(json!({ "v": crate::state::version_of(&list), "approvals": list }))

@@ -38,6 +38,8 @@ pub struct Config {
     /// any other name are refused: DNS-rebinding defence). Tailscale Serve and quick-tunnel names
     /// are added automatically.
     pub allowed_hosts: Vec<String>,
+    /// Folders, besides your home folder, where the phone may start a new agent session (`~` allowed).
+    pub new_session_roots: Vec<String>,
 }
 
 impl Default for Config {
@@ -54,6 +56,7 @@ impl Default for Config {
             tailscale: false,
             push_extra_hosts: Vec::new(),
             allowed_hosts: Vec::new(),
+            new_session_roots: Vec::new(),
         }
     }
 }

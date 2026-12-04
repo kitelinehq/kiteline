@@ -22,7 +22,7 @@ fn refuse(status: u16, code: &'static str, message: impl Into<String>) -> Refuse
 }
 
 /// Environment variables that describe the old terminal or mark a nested agent: not carried over.
-fn drop_var(k: &str) -> bool {
+pub(crate) fn drop_var(k: &str) -> bool {
     k.starts_with("CLAUDE_CODE_")
         || matches!(k, "CLAUDECODE" | "CLAUDE_PID" | "TMUX" | "TMUX_PANE" | "TERM_SESSION_ID" | "WINDOWID" | "_")
         || k.starts_with("TERM_PROGRAM")

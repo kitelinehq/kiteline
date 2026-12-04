@@ -1,0 +1,230 @@
+//! `POST /api/sessions` (new agent session) and `GET /api/folders`, against an in-memory router.
+//! Nothing here starts a real agent: tmux and the agent are stand-in scripts.
+
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::connect_info::MockConnectInfo;
+use axum::http::{header, Request, StatusCode};
+use axum::Router;
+use http_body_util::BodyExt;
+use kl_core::{Config, Paths};
+use kl_server::auth::AuthFiles;
+use kl_server::{router, App};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+struct Env {
+    dir: tempfile::TempDir,
+    app: Arc<App>,
+    home: PathBuf,
+    cookie: String,
+}
+
+fn script(path: &Path, body: &str) {
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A signed-in, approved phone; `home/proj` and `outside/` exist; one transcript in `home/proj`.
+/// `setup` adjusts the launcher (agent and tmux programs) before the app is shared.
+async fn env(setup: impl FnOnce(&mut kl_server::newsession::Launcher, &Path)) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(home.join("proj")).unwrap();
+    fs::create_dir_all(dir.path().join("outside")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("outside"), home.join("escape")).unwrap();
+    let paths = Paths::with(dir.path().join("data"), &home);
+    paths.ensure().unwrap();
+    let project = home.join(".claude/projects/-proj");
+    fs::create_dir_all(&project).unwrap();
+    let cwd = home.join("proj").to_string_lossy().into_owned();
+    let row =
+        json!({"type":"user","sessionId":"abc","cwd":cwd,"timestamp":"2026-11-05T10:00:00Z","message":{"role":"user","content":"hi"}});
+    fs::write(project.join("abc.jsonl"), format!("{row}\n")).unwrap();
+    let mut app = App::new(paths.clone(), Config { history_days: 0, ..Config::default() });
+    {
+        let a = Arc::get_mut(&mut app).unwrap();
+        a.probe_processes = false;
+        a.discovery.get_mut().unwrap().opencode_enabled = false;
+        a.launcher.claude = None;
+        a.launcher.codex = None;
+        setup(&mut a.launcher, dir.path());
+    }
+    app.rescan();
+    let files = AuthFiles::new(&paths);
+    files.set_password("correct horse").unwrap();
+    let code = files.new_pair_code().unwrap();
+    let r = svc(&app);
+    let (s, h, _) = call(&r, post("/api/auth", json!({"password":"","pairCode":code}), None)).await;
+    assert_eq!(s, StatusCode::OK);
+    let cookie =
+        h.get(header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().trim_start_matches("kl_session=").to_string();
+    Env { dir, app, home, cookie }
+}
+
+fn svc(app: &Arc<App>) -> Router {
+    router(app.clone(), false).layer(MockConnectInfo("203.0.113.20:4000".parse::<SocketAddr>().unwrap()))
+}
+
+async fn call(r: &Router, req: Request<Body>) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let res = r.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+fn post(path: &str, body: Value, cookie: Option<&str>) -> Request<Body> {
+    let mut b = Request::post(path)
+        .header(header::HOST, "kl.test")
+        .header(header::ORIGIN, "https://kl.test")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, format!("kl_session={c}"));
+    }
+    b.body(Body::from(body.to_string())).unwrap()
+}
+
+fn get(path: &str, cookie: Option<&str>) -> Request<Body> {
+    let mut b = Request::get(path).header(header::HOST, "kl.test");
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, format!("kl_session={c}"));
+    }
+    b.body(Body::empty()).unwrap()
+}
+
+impl Env {
+    async fn start(&self, body: Value) -> (StatusCode, Value) {
+        let (s, _, b) = call(&svc(&self.app), post("/api/sessions", body, Some(&self.cookie))).await;
+        (s, b)
+    }
+}
+
+/// An agent "program" that exists (never run by these tests).
+fn fake_agent(l: &mut kl_server::newsession::Launcher, dir: &Path) {
+    let p = dir.join("bin/claude");
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    script(&p, "exit 0");
+    l.claude = Some(p);
+    l.codex = Some(dir.join("nowhere/codex")); // whatever this machine has installed
+}
+
+#[tokio::test]
+async fn needs_an_approved_phone_and_same_origin() {
+    let e = env(fake_agent).await;
+    let r = svc(&e.app);
+    let body = json!({"agent":"claude","folder":"~/proj"});
+    let (s, _, _) = call(&r, post("/api/sessions", body.clone(), None)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, _) = call(&r, post("/api/sessions", body.clone(), Some("forged.cookie"))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, _) = call(&r, get("/api/folders", None)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // A pending phone (password, no pairing code) is refused too.
+    let (s, h, _) = call(&r, post("/api/auth", json!({"password":"correct horse"}), None)).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let pending =
+        h.get(header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().trim_start_matches("kl_session=").to_string();
+    let (s, _, b) = call(&r, post("/api/sessions", body.clone(), Some(&pending))).await;
+    assert_eq!((s, b["error"].as_str()), (StatusCode::FORBIDDEN, Some("pending")));
+    // Another site's page can't start anything, even with the cookie.
+    let mut req = post("/api/sessions", body, Some(&e.cookie));
+    req.headers_mut().insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+    let (s, _, _) = call(&r, req).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn folder_must_exist_and_stay_under_home() {
+    let e = env(fake_agent).await;
+    let outside = e.dir.path().join("outside");
+    for (folder, status, code) in [
+        ("~/escape", 403, "folder_refused"),
+        ("~/proj/../../outside", 403, "folder_refused"),
+        (outside.to_str().unwrap(), 403, "folder_refused"),
+        ("/", 403, "folder_refused"),
+        ("~/does-not-exist", 404, "no_folder"),
+        ("proj", 400, "bad_folder"),
+        ("", 400, "no_folder"),
+    ] {
+        let (s, b) = e.start(json!({"agent":"claude","folder":folder})).await;
+        assert_eq!((s.as_u16(), b["code"].as_str()), (status, Some(code)), "{folder}: {b}");
+        assert!(!b["error"].as_str().unwrap().is_empty());
+    }
+    let (s, b) = e.start(json!({"agent":"gemini","folder":"~/proj"})).await;
+    assert_eq!((s.as_u16(), b["code"].as_str()), (400, Some("bad_agent")));
+    let (s, _) = e.start(json!({"agent":"claude"})).await;
+    assert_eq!(s.as_u16(), 422, "folder is required");
+}
+
+#[tokio::test]
+async fn agent_not_installed_and_tmux_missing() {
+    let e = env(|l, dir| {
+        l.claude = Some(dir.join("nowhere/claude"));
+        l.codex = Some(dir.join("nowhere/codex"));
+    })
+    .await;
+    let (s, b) = e.start(json!({"agent":"claude","folder":"~/proj"})).await;
+    assert_eq!((s.as_u16(), b["code"].as_str()), (409, Some("not_installed")), "{b}");
+    assert_eq!(b["error"], "Claude Code is not installed on the computer (no `claude` found).");
+    let (_, _, f) = call(&svc(&e.app), get("/api/folders", Some(&e.cookie))).await;
+    assert_eq!(f["agents"], json!([]), "only installed agents are offered");
+
+    let e = env(|l, dir| {
+        fake_agent(l, dir);
+        l.tmux = Some(dir.join("nowhere/tmux"));
+    })
+    .await;
+    let (s, b) = e.start(json!({"agent":"claude","folder":"~/proj"})).await;
+    assert_eq!((s.as_u16(), b["code"].as_str()), (409, Some("no_tmux")), "{b}");
+}
+
+/// The pane command is the agent program alone: the first message never goes on the command line,
+/// and no permission flags are added. (tmux is a stand-in that records its arguments; the "agent" then
+/// "exits", so the start reports that clearly instead of waiting.)
+#[tokio::test]
+async fn prompt_never_in_argv_and_no_flags() {
+    let e = env(|l, dir| {
+        fake_agent(l, dir);
+        let log = dir.join("tmux-args");
+        let tmux = dir.join("bin/tmux");
+        script(
+            &tmux,
+            &format!(
+                "case \" $* \" in *' new-session '*) printf '%s\\n' \"$@\" > '{}'; echo /dev/ttys999;; *) exit 1;; esac",
+                log.display()
+            ),
+        );
+        l.tmux = Some(tmux);
+    })
+    .await;
+    let secret = "PROMPT-MUST-NOT-BE-IN-ARGV";
+    let (s, b) = e.start(json!({"agent":"claude","folder":"~/proj","prompt":secret})).await;
+    assert_eq!((s.as_u16(), b["code"].as_str()), (502, Some("exited")), "{b}");
+    assert_eq!(b["error"], "Claude Code exited right after starting. Run `claude` in that folder on the computer to see why.");
+    let args: Vec<String> = fs::read_to_string(e.dir.path().join("tmux-args")).unwrap().lines().map(String::from).collect();
+    let all = args.join("\n");
+    assert!(!all.contains(secret), "{all}");
+    assert!(!all.contains("--dangerously") && !all.contains("--permission-mode") && !all.contains("--yolo"), "{all}");
+    let program = e.dir.path().join("bin/claude");
+    assert_eq!(args.last().map(PathBuf::from), Some(program), "the program is the last argument: {all}");
+    let c = args.iter().position(|a| a == "-c").unwrap();
+    assert_eq!(PathBuf::from(&args[c + 1]), e.home.join("proj").canonicalize().unwrap(), "starts in the folder");
+    assert!(args.iter().any(|a| a.starts_with("kl-new-claude-")), "a Kiteline-managed tmux session name");
+    assert!(args.iter().all(|a| !a.starts_with("CLAUDE_CODE_") && !a.starts_with("TMUX=")), "{all}");
+}
+
+#[tokio::test]
+async fn folders_lists_recent_valid_folders_and_installed_agents() {
+    let e = env(fake_agent).await;
+    let (s, _, b) = call(&svc(&e.app), get("/api/folders", Some(&e.cookie))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b["folders"].as_array().unwrap().len(), 1, "{b}");
+    assert_eq!(b["folders"][0]["label"], "~/proj");
+    assert_eq!(b["agents"], json!([{"id":"claude","name":"Claude Code"}]));
+}
