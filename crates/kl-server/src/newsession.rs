@@ -170,6 +170,9 @@ pub struct Launcher {
     aliases: Mutex<VecDeque<(String, String)>>,
     results: Mutex<VecDeque<(String, watch::Receiver<Progress>)>>,
     cancelled: AtomicBool,
+    /// Held from counting the `kl-new-*` sessions until tmux made the new one, so starts at the same time
+    /// can't pass the cap together.
+    launching: Mutex<()>,
     /// First-message outcomes, for the event stream: `{startId, id, prompt}`.
     pub events: broadcast::Sender<Value>,
 }
@@ -191,6 +194,7 @@ impl Launcher {
             aliases: Mutex::new(VecDeque::new()),
             results: Mutex::new(VecDeque::new()),
             cancelled: AtomicBool::new(false),
+            launching: Mutex::new(()),
             events: broadcast::channel(16).0,
         }
     }
@@ -243,14 +247,23 @@ impl Launcher {
     /// (a placeholder keyed by pid + start time), and never let it stand for a session that existed before.
     pub fn place_new_panes(&self, sessions: &mut Vec<Session>, probe: &LiveProbe) {
         let mut panes = self.panes.lock().unwrap();
-        let ours = |p: &Pane, a: &kl_platform::AgentProc| a.harness == p.harness && a.info.tty == p.tty && a.info.start + 1 >= p.launched;
+        let ours = |p: &Pane, a: &kl_platform::AgentProc| {
+            !p.tty.is_empty() && a.harness == p.harness && a.info.tty == p.tty && a.info.start + 1 >= p.launched
+        };
         panes.retain(|p| p.at.elapsed() < self.list_timeout + Duration::from_secs(30) || probe.agents.iter().any(|a| ours(p, a)));
         let new_pid = |pid: i32| panes.iter().any(|p| probe.agents.iter().any(|a| a.info.pid == pid && ours(p, a)));
         for p in panes.iter() {
             for a in probe.agents.iter().filter(|a| ours(p, a)) {
                 let (pid, start) = (a.info.pid, a.info.start);
-                let older: Vec<usize> =
-                    (0..sessions.len()).filter(|&i| sessions[i].pid == Some(pid) && p.before.contains(&sessions[i].id)).collect();
+                // Only a folder guess is undone: the agent's own record (Claude) or its open transcript says
+                // exactly which session it runs, e.g. an older session resumed in this pane.
+                let exact = |s: &Session| {
+                    probe.claude.get(&s.native_id).is_some_and(|r| r.pid == pid)
+                        || s.file.as_ref().and_then(|f| probe.open.get(f)) == Some(&pid)
+                };
+                let older: Vec<usize> = (0..sessions.len())
+                    .filter(|&i| sessions[i].pid == Some(pid) && p.before.contains(&sessions[i].id) && !exact(&sessions[i]))
+                    .collect();
                 for i in older {
                     tracing::debug!(session = %sessions[i].id, pid, "new session: not tying the new agent to an older session");
                     // The folder guess picked the new agent; the older session's own agent, if it still runs, is
@@ -531,7 +544,13 @@ pub fn plan(app: &App, agent: &str, folder: &Path, prompt: Option<&str>) -> Resu
         .launcher
         .tmux()
         .ok_or_else(|| refuse(409, "no_tmux", "Install tmux on the computer first (brew install tmux / apt install tmux)."))?;
-    let live = live_new_sessions(&tmux);
+    check_cap(&tmux)?;
+    Ok(Plan { agent, program, tmux, folder, prompt })
+}
+
+/// At most [`MAX_LIVE`] `kl-new-*` tmux sessions.
+fn check_cap(tmux: &Path) -> Result<(), Refused> {
+    let live = live_new_sessions(tmux);
     if live.len() >= MAX_LIVE {
         return Err(refuse(
             429,
@@ -543,7 +562,7 @@ pub fn plan(app: &App, agent: &str, folder: &Path, prompt: Option<&str>) -> Resu
             ),
         ));
     }
-    Ok(Plan { agent, program, tmux, folder, prompt })
+    Ok(())
 }
 
 /// A started agent: its tmux session and pane tty (`ttys004`, `pts/3`).
@@ -623,7 +642,13 @@ pub fn launch(app: &App, p: &Plan) -> Result<(Started, KillGuard), Refused> {
     let mut cmd = tmux_cmd(&p.tmux);
     cmd.args(["new-session", "-d", "-P", "-F", "#{pane_tty}", "-s", &name, "-x", "160", "-y", "45", "-c"]).arg(&p.folder);
     cmd.args(pane_argv(&helper, &env_file, shell.as_deref(), &p.program));
+    let one_at_a_time = app.launcher.launching.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(r) = check_cap(&p.tmux) {
+        let _ = std::fs::remove_file(&env_file);
+        return Err(r);
+    }
     let out = cmd.output();
+    drop(one_at_a_time);
     let failed = match &out {
         Ok(o) if o.status.success() => None,
         Ok(o) => Some(format!("tmux: {}", String::from_utf8_lossy(&o.stderr).trim())),
@@ -635,6 +660,10 @@ pub fn launch(app: &App, p: &Plan) -> Result<(Started, KillGuard), Refused> {
     }
     let guard = KillGuard { tmux: p.tmux.clone(), name: name.clone(), armed: true };
     let tty = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_start_matches("/dev/").to_string()).unwrap_or_default();
+    if tty.is_empty() {
+        let _ = std::fs::remove_file(&env_file);
+        return Err(refuse(500, "no_tty", "tmux did not say which terminal the new session has, so it was closed."));
+    }
     app.launcher.panes.lock().unwrap().push(Pane { tty: tty.clone(), harness: p.agent.harness(), launched, at: Instant::now(), before });
     // The helper deletes the file before it starts the shell; don't leave it behind if it never ran.
     let t0 = Instant::now();
@@ -737,16 +766,22 @@ pub struct Request {
     pub folder: PathBuf,
     pub prompt: Option<String>,
     pub start_id: Option<String>,
+    /// The phone that asked, for the log.
+    pub device: Option<String>,
 }
 
-/// Check and start, in its own task. The receiver says how it goes; a repeat with the same `startId`
-/// gets the same receiver (never a second agent).
-pub async fn begin(app: &Arc<App>, req: Request) -> Result<watch::Receiver<Progress>, Refused> {
+/// Start in its own task: nothing here waits, so a dropped phone connection can't leave a start half
+/// done. The receiver says how it goes; a repeat with the same `startId` gets the same receiver (never a
+/// second agent).
+pub fn begin(app: &Arc<App>, req: Request) -> Result<watch::Receiver<Progress>, Refused> {
     let l = &app.launcher;
     if let Some(id) = &req.start_id {
         if !crate::send::valid_delivery_id(id) {
             return Err(refuse(400, "bad_request", "startId: 8–64 letters, digits, - or _"));
         }
+    }
+    if l.refusals.count() >= MAX_REFUSALS_PER_MINUTE {
+        return Err(refuse(429, "rate_limited", "Too many refused starts in the last minute. Wait a minute."));
     }
     let (tx, rx) = watch::channel(Progress::Starting);
     if let Some(id) = &req.start_id {
@@ -759,16 +794,21 @@ pub async fn begin(app: &Arc<App>, req: Request) -> Result<watch::Receiver<Progr
         }
         r.push_back((id.clone(), rx.clone()));
     }
+    tokio::spawn(run(app.clone(), req, tx));
+    Ok(rx)
+}
+
+async fn run(app: Arc<App>, req: Request, tx: watch::Sender<Progress>) {
+    let l = &app.launcher;
+    let device = req.device.clone().unwrap_or_default();
+    // Refused before anything ran: not remembered, so the phone can fix it and try again.
     let refused = |r: Refused| {
         if let Some(id) = &req.start_id {
-            l.results.lock().unwrap().retain(|(k, _)| k != id); // a refusal is not remembered: fix and retry
+            l.results.lock().unwrap().retain(|(k, _)| k != id);
         }
-        tx.send_replace(Progress::Finished(Err(r.clone())));
-        r
+        tracing::info!(device = %device, code = r.code, status = r.status, "new session refused");
+        tx.send_replace(Progress::Finished(Err(r)));
     };
-    if l.refusals.count() >= MAX_REFUSALS_PER_MINUTE {
-        return Err(refused(refuse(429, "rate_limited", "Too many refused starts in the last minute. Wait a minute.")));
-    }
     let (a2, r2) = (app.clone(), req.clone());
     let checked = tokio::task::spawn_blocking(move || plan(&a2, &r2.agent, &r2.folder, r2.prompt.as_deref()))
         .await
@@ -777,17 +817,12 @@ pub async fn begin(app: &Arc<App>, req: Request) -> Result<watch::Receiver<Progr
         Ok(p) => p,
         Err(r) => {
             l.refusals.add();
-            return Err(refused(r));
+            return refused(r);
         }
     };
     if !l.starts.take(MAX_STARTS_PER_MINUTE) {
-        return Err(refused(refuse(429, "rate_limited", "Too many new sessions in the last minute. Wait a minute.")));
+        return refused(refuse(429, "rate_limited", "Too many new sessions in the last minute. Wait a minute."));
     }
-    tokio::spawn(run(app.clone(), plan, req.start_id, tx));
-    Ok(rx)
-}
-
-async fn run(app: Arc<App>, plan: Plan, start_id: Option<String>, tx: watch::Sender<Progress>) {
     let a2 = app.clone();
     let res = tokio::task::spawn_blocking(move || {
         let (st, guard) = launch(&a2, &plan)?;
@@ -798,18 +833,21 @@ async fn run(app: Arc<App>, plan: Plan, start_id: Option<String>, tx: watch::Sen
     .await;
     let (plan, st, id) = match res {
         Ok(Ok(v)) => v,
+        Ok(Err(r)) if r.code == "too_many" => return refused(r),
         Ok(Err(r)) => {
-            tracing::warn!(code = r.code, message = ?r.message, "new session: start failed");
+            tracing::warn!(device = %device, code = r.code, status = r.status, "new session: start failed");
             tx.send_replace(Progress::Finished(Err(r)));
             return;
         }
         Err(e) => {
-            tracing::error!("new session: start task failed: {e}");
+            tracing::error!(device = %device, "new session: start task failed: {e}");
             tx.send_replace(Progress::Finished(Err(refuse(500, "internal", "The start failed; its tmux session was closed."))));
             return;
         }
     };
     app.wake.notify_one();
+    tracing::info!(device = %device, session = %id, tmux = %st.tmux_name, "new session started");
+    let start_id = req.start_id;
     let mut body = json!({ "id": id, "tmux": st.tmux_name, "attach": format!("tmux attach -t {}", st.tmux_name), "startId": start_id });
     let Some(text) = &plan.prompt else {
         tx.send_replace(Progress::Finished(Ok(body)));
@@ -818,7 +856,8 @@ async fn run(app: Arc<App>, plan: Plan, start_id: Option<String>, tx: watch::Sen
     body["prompt"] = json!({ "status": "pending" });
     tx.send_replace(Progress::Listed(body.clone()));
     let outcome = deliver_first(&app, &id, text).await;
-    tracing::info!(session = %id, outcome = ?outcome, "new session: first message");
+    // Status or code only: a refusal's text can quote what was typed at the desk.
+    tracing::info!(device = %device, session = %id, status = ?outcome["status"], code = ?outcome["code"], "new session: first message");
     body["prompt"] = outcome.clone();
     let _ = app.launcher.events.send(json!({ "startId": start_id, "id": id, "prompt": outcome }));
     tx.send_replace(Progress::Finished(Ok(body)));
@@ -1044,6 +1083,42 @@ mod tests {
         l.place_new_panes(&mut both, &with_own);
         assert_eq!((both[0].live_state, both[0].pid, both[0].tty.as_str()), (LiveState::Open, Some(41), "ttys001"));
         assert_eq!(both[1].id, "codex:new-42-1001");
+
+        // An older session resumed in the new pane is that agent's exact session (its own record): kept.
+        let mut resumed = Session::new(Harness::Claude, "older-claude", chrono::Utc::now());
+        resumed.live_state = LiveState::Open;
+        resumed.pid = Some(52);
+        resumed.pid_start = Some(1_002);
+        resumed.tty = "ttys010".into();
+        l.panes.lock().unwrap().push(Pane {
+            tty: "ttys010".into(),
+            harness: Harness::Claude,
+            launched: 1_000,
+            at: Instant::now(),
+            before: ["claude:older-claude".to_string()].into(),
+        });
+        let mut rprobe = LiveProbe { agents: vec![agent(52, Harness::Claude, "ttys010", 1_002, "/w/app")], ..Default::default() };
+        let rec = |pid| kl_platform::ClaudeLive {
+            pid,
+            session_id: "older-claude".into(),
+            status: "idle".into(),
+            status_updated_at: 0,
+            cwd: "/w/app".into(),
+            name: String::new(),
+        };
+        rprobe.claude.insert("older-claude".into(), rec(52));
+        let mut rs = vec![resumed.clone()];
+        l.place_new_panes(&mut rs, &rprobe);
+        assert_eq!(rs.len(), 1, "no placeholder for a resumed session");
+        assert_eq!((rs[0].live_state, rs[0].pid), (LiveState::Open, Some(52)));
+        // Its open transcript counts the same (Codex, Pi).
+        rprobe.claude.clear();
+        let mut by_file = resumed;
+        by_file.file = Some("/h/.claude/projects/x/older-claude.jsonl".into());
+        rprobe.open.insert("/h/.claude/projects/x/older-claude.jsonl".into(), 52);
+        let mut rs = vec![by_file];
+        l.place_new_panes(&mut rs, &rprobe);
+        assert_eq!((rs.len(), rs[0].pid), (1, Some(52)));
         assert_eq!(sessions.len(), 2);
         let ph = &sessions[1];
         assert_eq!((ph.id.as_str(), ph.title.as_str(), ph.cwd.as_str()), ("codex:new-42-1001", "New session", "/w/app"));

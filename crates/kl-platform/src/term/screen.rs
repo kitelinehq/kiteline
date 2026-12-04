@@ -110,14 +110,24 @@ fn numbered(t: &str) -> bool {
     b.len() > 3 && b[0].is_ascii_digit() && b[0] != b'0' && b[1] == b'.' && b[2] == b' '
 }
 
-/// The prompt line is a numbered option and another numbered option sits right above or below it.
+/// Column of the first `N. ` on a line (after a prompt character, if any), counting visible characters.
+fn number_column(line: &str) -> Option<usize> {
+    let v: Vec<char> = visible(line).into_iter().map(|(c, _)| if c == '\u{a0}' { ' ' } else { c }).collect();
+    let start = v.iter().position(|c| !c.is_whitespace() && *c != '│' && !PROMPTS.contains(c))?;
+    let rest: String = v[start..].iter().collect();
+    numbered(&rest).then_some(start)
+}
+
+/// A numbered selection menu: the prompt line is option `N. ` and another option sits one or two lines
+/// above or below it, its number in the same column. Never inside the agent's input box (a rule right
+/// above the prompt line): there `1. …` / `2. …` is a draft typed at the desk.
 fn is_menu(lines: &[&str], at: usize, typed: &str) -> bool {
-    if !numbered(typed) {
+    if !numbered(typed) || at > 0 && is_rule(lines[at - 1]) {
         return false;
     }
-    let plain = |i: usize| visible(lines[i]).into_iter().map(|(c, _)| if c == '\u{a0}' { ' ' } else { c }).collect::<String>();
-    let near = at.saturating_sub(8)..(at + 9).min(lines.len());
-    near.filter(|&i| i != at).any(|i| numbered(plain(i).trim_start_matches(|c: char| c.is_whitespace() || c == '│')))
+    let Some(col) = number_column(lines[at]) else { return false };
+    let near = at.saturating_sub(2)..(at + 3).min(lines.len());
+    near.filter(|&i| i != at).any(|i| number_column(lines[i]) == Some(col))
 }
 
 fn looks_like_placeholder(t: &str) -> bool {
@@ -167,9 +177,13 @@ mod tests {
         assert_eq!(input_line(trust), InputLine::Menu);
         // Codex's prompt character.
         assert_eq!(input_line("\n› 1. Yes, allow Codex to work in this folder\n  2. No, quit\n"), InputLine::Menu);
-        // A lone numbered line typed at the desk is still text, not a menu.
+        // Numbered lines typed at the desk are text, not a menu.
         assert_eq!(input_line("\n❯\u{a0}1. fix the bug\n"), InputLine::Text("1. fix the bug".into()));
         assert_eq!(input_line("\n❯\u{a0}2024. a year\n  2. x\n"), InputLine::Text("2024. a year\n2. x".into()));
+        let draft = format!("{RULE}\n❯\u{a0}1. fix the bug\n  2. add a test\n{RULE}\n");
+        assert_eq!(input_line(&draft), InputLine::Text("1. fix the bug\n2. add a test".into()), "a numbered draft in the input box");
+        assert_eq!(input_line("\n❯\u{a0}1. fix\n      2. x\n"), InputLine::Text("1. fix\n2. x".into()), "not the same column");
+        assert_eq!(input_line("\n❯\u{a0}1. a\n  b\n  c\n  2. d\n"), InputLine::Text("1. a\nb\nc\n2. d".into()), "too far apart");
     }
 
     #[test]

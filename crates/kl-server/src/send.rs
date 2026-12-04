@@ -261,11 +261,13 @@ pub async fn send(app: Arc<App>, session_id: &str, text: String, delivery_id: &s
         return Err(refuse(413, "too_long", "Message too long (100 KB max)."));
     }
     let session = app.session(session_id).ok_or_else(|| refuse(404, "not_found", "No such session."))?;
-    if !app.deliveries.busy.lock().unwrap().insert(session_id.to_string()) {
+    // Keyed by the session found: a new session's placeholder id and its own id share one lock.
+    let key = session.id.clone();
+    if !app.deliveries.busy.lock().unwrap().insert(key.clone()) {
         return Err(refuse(409, "busy", "Another message to this session is still being sent."));
     }
     let result = send_locked(&app, session, text, delivery_id).await;
-    app.deliveries.busy.lock().unwrap().remove(session_id);
+    app.deliveries.busy.lock().unwrap().remove(&key);
     result
 }
 

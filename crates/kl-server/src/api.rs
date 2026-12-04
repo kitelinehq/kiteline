@@ -290,11 +290,19 @@ pub struct NewSessionBody {
 /// soon as the session is listed; `prompt` is `{status: "pending"}` until the first message went in (then
 /// a `start` event).
 pub async fn new_session(State(app): State<AppState>, Authed(me): Authed, Json(body): Json<NewSessionBody>) -> Response {
-    tracing::info!(device = %me.id, agent = ?body.agent, folder = ?body.folder, "new session requested from phone");
+    let shown: String = body.folder.chars().take(200).collect(); // the 4096-byte limit is checked below
+    let agent: String = body.agent.chars().take(20).collect();
+    tracing::info!(device = %me.id, agent = ?agent, folder = ?shown, "new session requested from phone");
     let res = match crate::newsession::folder_input(body.folder.trim(), &app.paths.home) {
         Ok(folder) => {
-            let req = crate::newsession::Request { agent: body.agent, folder, prompt: body.prompt, start_id: body.start_id };
-            match crate::newsession::begin(&app, req).await {
+            let req = crate::newsession::Request {
+                agent: body.agent,
+                folder,
+                prompt: body.prompt,
+                start_id: body.start_id,
+                device: Some(me.id.clone()),
+            };
+            match crate::newsession::begin(&app, req) {
                 Ok(rx) => crate::newsession::until_listed(rx).await,
                 Err(r) => Err(r),
             }
@@ -310,7 +318,7 @@ pub async fn new_session(State(app): State<AppState>, Authed(me): Authed, Json(b
             (StatusCode::CREATED, Json(v)).into_response()
         }
         Err(r) => {
-            tracing::warn!(device = %me.id, code = r.code, message = ?r.message, "new session refused");
+            tracing::warn!(device = %me.id, code = r.code, status = r.status, "new session not started");
             refused(r)
         }
     }

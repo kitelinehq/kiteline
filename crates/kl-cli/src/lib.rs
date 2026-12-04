@@ -503,10 +503,10 @@ fn new_session(
     };
     let rt = tokio::runtime::Runtime::new()?;
     let prompt = (!message.trim().is_empty()).then_some(message);
-    let req = newsession::Request { agent, folder, prompt, start_id: None };
+    let req = newsession::Request { agent, folder, prompt, start_id: None, device: None };
     let v = rt
         .block_on(async {
-            let rx = newsession::begin(&app, req).await?;
+            let rx = newsession::begin(&app, req)?;
             tokio::select! {
                 r = newsession::until_finished(rx.clone()) => r,
                 // Ctrl-C while waiting for the agent closes its tmux session; once listed, the agent stays.

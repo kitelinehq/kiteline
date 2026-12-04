@@ -191,8 +191,9 @@ async fn agent_not_installed_and_tmux_missing() {
 }
 
 /// A stand-in tmux. `new-session` records its arguments (one per line) and a copy of the environment file,
-/// then deletes the file as the real helper would and prints a pane tty; `has-session` answers
-/// `alive` (0/1); `list-sessions` prints `sessions`; `kill-session` is logged.
+/// then deletes the file as the real helper would, adds the session to its list and prints a pane tty
+/// (the contents of `tty` if that file exists); `has-session` answers `alive` (0/1); `list-sessions`
+/// prints `sessions` plus the ones it made; `kill-session` is logged.
 fn fake_tmux(dir: &Path, alive: bool, sessions: &[&str]) -> PathBuf {
     let tmux = dir.join("bin/tmux");
     fs::create_dir_all(tmux.parent().unwrap()).unwrap();
@@ -205,10 +206,10 @@ case "$cmd" in
   new-session)
     printf '%s\n' "$@" > '{d}/tmux-args'
     echo x >> '{d}/launches'
-    prev=; for a in "$@"; do [ "$prev" = takeover-exec ] && {{ cp "$a" '{d}/env-copy'; ls -l "$a" > '{d}/env-mode'; rm -f "$a"; }}; prev=$a; done
-    echo /dev/ttys999;;
+    prev=; for a in "$@"; do [ "$prev" = takeover-exec ] && {{ cp "$a" '{d}/env-copy'; ls -l "$a" > '{d}/env-mode'; rm -f "$a"; }}; [ "$prev" = -s ] && echo "$a" >> '{d}/made'; prev=$a; done
+    if [ -f '{d}/tty' ]; then cat '{d}/tty'; else echo /dev/ttys999; fi;;
   has-session) exit {alive};;
-  list-sessions) printf '{list}';;
+  list-sessions) printf '{list}'; cat '{d}/made' 2>/dev/null;;
   kill-session) echo "$*" >> '{d}/killed';;
   *) exit 1;;
 esac"#,
@@ -321,8 +322,9 @@ async fn a_cancelled_start_closes_its_tmux_session() {
         folder: e.home.join("proj"),
         prompt: Some("never typed".into()),
         start_id: None,
+        device: None,
     };
-    let rx = kl_server::newsession::begin(&e.app, req).await.unwrap();
+    let rx = kl_server::newsession::begin(&e.app, req).unwrap();
     for _ in 0..50 {
         if e.dir.path().join("launches").exists() {
             break;
@@ -334,6 +336,79 @@ async fn a_cancelled_start_closes_its_tmux_session() {
     assert_eq!(r.code, "cancelled");
     let killed = fs::read_to_string(e.dir.path().join("killed")).unwrap();
     assert!(killed.contains("kill-session -t =kl-new-claude-"), "{killed}");
+}
+
+/// Starts at the same moment can't pass the cap together: counting and making the session are one step.
+#[tokio::test]
+async fn simultaneous_starts_respect_the_cap() {
+    let names: Vec<String> = (0..7).map(|i| format!("kl-new-claude-00000{i}")).collect();
+    let list: Vec<&str> = names.iter().map(String::as_str).collect();
+    let e = env(move |l, dir| {
+        fake_agent(l, dir);
+        l.tmux = Some(fake_tmux(dir, false, &list));
+    })
+    .await;
+    let (a, b, c) = tokio::join!(
+        e.start(json!({"agent":"claude","folder":"~/proj"})),
+        e.start(json!({"agent":"claude","folder":"~/proj"})),
+        e.start(json!({"agent":"claude","folder":"~/proj"}))
+    );
+    let codes: Vec<&str> = [&a, &b, &c].iter().map(|(_, b)| b["code"].as_str().unwrap_or_default()).collect();
+    assert_eq!(fs::read_to_string(e.dir.path().join("launches")).unwrap(), "x\n", "one more, then the cap: {codes:?}");
+    assert_eq!(codes.iter().filter(|c| **c == "too_many").count(), 2, "{codes:?}");
+}
+
+/// tmux that doesn't say which terminal the pane has: refused, and its session closed.
+#[tokio::test]
+async fn a_pane_without_a_terminal_is_closed() {
+    let e = env(|l, dir| {
+        fake_agent(l, dir);
+        l.tmux = Some(fake_tmux(dir, true, &[]));
+        fs::write(dir.join("tty"), "").unwrap();
+    })
+    .await;
+    let (s, b) = e.start(json!({"agent":"claude","folder":"~/proj"})).await;
+    assert_eq!((s.as_u16(), b["code"].as_str()), (500, Some("no_tty")), "{b}");
+    assert!(fs::read_to_string(e.dir.path().join("killed")).unwrap().contains("kill-session -t =kl-new-claude-"));
+}
+
+/// A refused start is not remembered (fix it and retry with the same startId), and a phone that drops at
+/// any moment never leaves a start stuck: its outcome is known or it never began.
+#[tokio::test]
+async fn start_ids_after_refusals_and_early_drops() {
+    let e = env(|l, dir| {
+        fake_agent(l, dir);
+        l.tmux = Some(fake_tmux(dir, false, &[]));
+    })
+    .await;
+    let (s, b) = e.start(json!({"agent":"claude","folder":"~/nope","startId":"start-0000-0003"})).await;
+    assert_eq!((s.as_u16(), b["code"].as_str()), (404, Some("no_folder")));
+    let (s, _, _) = call(&svc(&e.app), get("/api/starts/start-0000-0003", Some(&e.cookie))).await;
+    assert_eq!(s.as_u16(), 404, "refusals are not remembered");
+    fs::create_dir_all(e.home.join("nope")).unwrap();
+    let (s, b) = e.start(json!({"agent":"claude","folder":"~/nope","startId":"start-0000-0003"})).await;
+    assert_eq!((s.as_u16(), b["code"].as_str()), (502, Some("exited")), "the retry ran: {b}");
+    for (n, polls) in [(4, 0), (5, 1), (6, 3)] {
+        let id = format!("start-0000-000{n}");
+        let r = svc(&e.app);
+        let req = post("/api/sessions", json!({"agent":"claude","folder":"~/proj","startId":id}), Some(&e.cookie));
+        let phone = tokio::spawn(async move { r.oneshot(req).await });
+        for _ in 0..polls {
+            tokio::task::yield_now().await;
+        }
+        phone.abort();
+        let mut last = 0;
+        for _ in 0..60 {
+            last = call(&svc(&e.app), get(&format!("/api/starts/{id}"), Some(&e.cookie))).await.0.as_u16();
+            if last != 202 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(last == 404 || last == 502, "start {n}: {last}");
+        let (s, b) = e.start(json!({"agent":"claude","folder":"~/proj","startId":id})).await;
+        assert_eq!((s.as_u16(), b["code"].as_str()), (502, Some("exited")), "start {n}: {b}");
+    }
 }
 
 #[tokio::test]
