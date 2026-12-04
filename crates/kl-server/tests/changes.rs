@@ -74,7 +74,8 @@ fn env() -> Env {
     let row =
         json!({"type":"user","sessionId":"abc","cwd":repo,"timestamp":"2026-11-05T10:00:00Z","message":{"role":"user","content":"Fix it"}});
     fs::write(project.join("abc.jsonl"), format!("{row}\n")).unwrap();
-    let mut app = App::new(paths.clone(), Config { history_days: 0, ..Config::default() });
+    let config = Config { history_days: 0, allowed_hosts: vec!["kl.test".into()], ..Config::default() };
+    let mut app = App::new(paths.clone(), config);
     {
         let a = Arc::get_mut(&mut app).unwrap();
         a.probe_processes = false;
@@ -86,8 +87,9 @@ fn env() -> Env {
     Env { dir, app, files, repo }
 }
 
+/// A phone on the LAN: it reaches the HTTPS listener (only loopback reaches the plain-HTTP one).
 fn svc(app: &Arc<App>) -> Router {
-    router(app.clone(), false).layer(MockConnectInfo("203.0.113.5:4000".parse::<SocketAddr>().unwrap()))
+    router(app.clone(), true).layer(MockConnectInfo("203.0.113.5:4000".parse::<SocketAddr>().unwrap()))
 }
 
 async fn call(r: &Router, req: Request<Body>) -> (StatusCode, Value) {
@@ -271,4 +273,41 @@ async fn changes_view_assets_are_served_and_linked() {
     let (_, index) = call(&r, Request::get("/").header(header::HOST, "kl.test").body(Body::empty()).unwrap()).await;
     let index = index.as_str().unwrap().to_string();
     assert!(index.contains(r#"<script src="/changes.js" defer></script>"#) && index.contains(r#"href="/changes.css""#));
+}
+
+#[tokio::test]
+async fn changes_routes_follow_the_host_and_origin_rules() {
+    let e = env();
+    let r = svc(&e.app);
+    let c = phone(&e);
+    e.app.auth.lock().unwrap().update_device(&c[..c.find('.').unwrap()], |d| d.may_commit = true);
+    fs::write(e.repo.join("a.txt"), "changed\n").unwrap();
+    let commit = json!({"message": "x", "paths": ["a.txt"], "confirm": true});
+    let urls = [
+        ("GET", format!("/api/sessions/{SID}/changes")),
+        ("GET", format!("/api/sessions/{SID}/changes/file?path=a.txt")),
+        ("POST", format!("/api/sessions/{SID}/commit")),
+        ("POST", format!("/api/sessions/{SID}/push")),
+        ("PUT", "/api/device/permissions".to_string()),
+    ];
+    for (m, u) in &urls {
+        let body = if *m == "PUT" { json!({"mayCommit": false}) } else { commit.clone() };
+        // A rebound DNS name: 421 before anything runs.
+        let mut req = send(m, u, &c, body.clone());
+        req.headers_mut().insert(header::HOST, "evil.example".parse().unwrap());
+        req.headers_mut().insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+        assert_eq!(call(&r, req).await.0, StatusCode::MISDIRECTED_REQUEST, "{m} {u}");
+        // The right host over the wrong scheme, or another origin: 403.
+        for origin in ["http://kl.test", "https://evil.example", "null"] {
+            let mut req = send(m, u, &c, body.clone());
+            req.headers_mut().insert(header::ORIGIN, origin.parse().unwrap());
+            assert_eq!(call(&r, req).await.0, StatusCode::FORBIDDEN, "{m} {u} {origin}");
+        }
+        if *m != "GET" {
+            let mut req = send(m, u, &c, body.clone());
+            req.headers_mut().remove(header::ORIGIN);
+            assert_eq!(call(&r, req).await.0, StatusCode::FORBIDDEN, "{m} {u} without Origin");
+        }
+    }
+    assert_eq!(git(&e.repo, &["rev-list", "--count", "HEAD"]).trim(), "1", "nothing committed");
 }
