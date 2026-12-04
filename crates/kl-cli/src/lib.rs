@@ -95,6 +95,13 @@ enum Cmd {
     /// Run as a Claude Code hook (reads the event on stdin). Installed by `kl hooks install`.
     #[command(hide = true)]
     Hook,
+    /// Used by take-over: load the environment file (then delete it) and run the agent.
+    #[command(hide = true, name = "takeover-exec")]
+    TakeoverExec {
+        env_file: std::path::PathBuf,
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     /// Change the phone password.
     Password {
         #[arg(long)]
@@ -211,6 +218,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Hook => {
             hooks::run_hook();
             Ok(())
+        }
+        Cmd::TakeoverExec { env_file, command } => {
+            let err = kl_server::takeover::exec_with_env_file(&env_file, &command[0], &command[1..]);
+            Err(anyhow::anyhow!("cannot start {}: {err}", command[0].to_string_lossy()))
         }
         Cmd::Hooks { action } => {
             let (paths, config) = load()?;
