@@ -12,7 +12,7 @@
 #   *_DIR hold the packages (kiteline_<v>_<arch>.deb / kiteline-<v>-1.<arch>.rpm); *VERSION = `kl --version`.
 set -u
 [ $# = 5 ] || { echo "usage: $0 deb|rpm NEW_DIR VERSION OLD_DIR OLD_VERSION" >&2; exit 2; }
-KIND=$1 NEW_DIR=$2 V=$3 OLD_DIR=$4 OLDV=$5
+KIND=$1 NEW_DIR=$(cd "$2" && pwd) V=$3 OLD_DIR=$(cd "$4" && pwd) OLDV=$5
 PASS=0; FAIL=0
 ok(){ echo "PASS  $1"; PASS=$((PASS+1)); }
 bad(){ echo "FAIL  $1"; FAIL=$((FAIL+1)); }

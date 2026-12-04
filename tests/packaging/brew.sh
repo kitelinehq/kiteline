@@ -62,7 +62,9 @@ brew install "$F" >"$W/install.log" 2>&1; rc=$?; cat "$W/install.log"
 check_bins "$V" fresh
 grep -q "kl setup" "$W/install.log" && grep -q "kl install" "$W/install.log" && ok "caveats: kl setup, kl install" || bad "caveats not shown"
 [ "$(readlink "$P/opt/kiteline")" != "" ] && [ -x "$P/Cellar/kiteline/$V/bin/kl" ] && ok "keg $P/Cellar/kiteline/$V" || bad "keg layout: $(ls -R "$P/Cellar/kiteline" 2>&1 | head)"
-codesign -v "$P/Cellar/kiteline/$V/bin/kl" 2>"$W/cs.log" && ok "installed kl has a valid code signature" || bad "codesign -v: $(cat "$W/cs.log")"
+if [ "$T" = aarch64-apple-darwin ]; then   # Apple silicon only runs signed code (the linker signs ad hoc)
+  codesign -v "$P/Cellar/kiteline/$V/bin/kl" 2>"$W/cs.log" && ok "installed kl has a valid code signature" || bad "codesign -v: $(cat "$W/cs.log")"
+fi
 brew test "$F" >"$W/test.log" 2>&1 && ok "brew test (formula test block)" || bad "brew test: $(cat "$W/test.log")"
 H="$W/data"
 KITELINE_HOME=$H kl doctor >"$W/doc0.log" 2>&1; rc=$?
@@ -93,7 +95,8 @@ brew uninstall kiteline >"$W/un2.log" 2>&1 && ok "brew uninstall" || bad "uninst
 [ -z "$(leftovers)" ] && ok "no keg, opt, link or bin entry left" || bad "left: $(leftovers)"
 ! brew list kiteline >/dev/null 2>&1 && [ -z "$(command -v kl)" ] && ok "brew list: not installed; kl not on PATH" || bad "still installed: $(command -v kl)"
 brew untap "$TAP" >"$W/untap.log" 2>&1 && [ ! -e "$TD" ] && ok "brew untap: tap folder gone" || bad "untap: $(cat "$W/untap.log")"
-rm -f "$cache" "$(brew --cache)"/downloads/*--kiteline-*.tar.gz
+echo "cached: $(ls -d "$cache" "$(brew --cache)"/kiteline--* "$(brew --cache)"/downloads/*--kiteline-* 2>/dev/null | tr '\n' ' ')"
+rm -f "$cache" "$(brew --cache)"/kiteline--* "$(brew --cache)"/downloads/*--kiteline-*   # brew keeps downloads until `brew cleanup`
 left=$(find "$P" "$(brew --cache)" -maxdepth 4 -iname '*kiteline*' 2>/dev/null)
 [ -z "$left" ] && ok "nothing named kiteline under $P or the Homebrew cache" || bad "left: $left"
 
