@@ -1258,9 +1258,26 @@ pub(crate) mod tests {
             "GIT_CONFIG_PARAMETERS='core.pager=evil'",
             "GIT_EXTERNAL_DIFF=evil",
             "NOEQUALS",
+            "HTTPS_PROXY=http://proxy.example.com:3128",
+            "HTTP_PROXY=http://proxy.example.com:3128",
+            "NO_PROXY=localhost",
+            "SSL_CERT_FILE=/etc/ssl/cert.pem",
+            "SSL_CERT_DIR=/etc/ssl/certs",
         ]);
         let keys: Vec<_> = e.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(keys, ["PATH", "SSH_AUTH_SOCK", "GIT_ASKPASS"]);
+        assert_eq!(
+            keys,
+            ["PATH", "SSH_AUTH_SOCK", "GIT_ASKPASS", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR"]
+        );
+    }
+
+    #[test]
+    fn a_stopped_agent_means_the_servers_own_environment() {
+        let path = std::env::var("PATH").unwrap();
+        for (pid, start) in [(None, None), (Some(i32::MAX - 1), Some(1)), (Some(std::process::id() as i32), Some(1))] {
+            let env = env_for(pid, start);
+            assert!(env.contains(&("PATH".to_string(), path.clone())), "{pid:?}");
+        }
     }
 
     #[test]

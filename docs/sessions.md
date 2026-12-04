@@ -32,26 +32,51 @@ at the next restart.
 ## See and commit changes
 
 Open a session and tap **Changes** (next to Conversation). If the session's folder is in a git repository, you
-see its branch, the branch it pushes to (its upstream) and how many commits it is ahead or behind, then every
-changed file (staged, unstaged and new) with the lines added and removed. Tap a file to read its diff.
+see its branch, its upstream branch and how many commits it is ahead or behind, then every changed file (staged,
+unstaged and new) with the lines added and removed. Tap a file to read its diff. Very long diffs are cut, with a
+note saying so. If git's answer was too long to read in full, or the line counts could not be read, the list says
+it may be incomplete; files whose names are not UTF-8 or contain control characters are not listed, and the list
+says how many there are. Look at those on the computer.
 
-**Comment on a line.** Tap any line of a diff, write a note and tap **Send to agent**. The agent gets it as a
-normal message, for example `In src/app.rs:42 — use the existing helper here`. It goes the same way as a message
-from the composer: nothing is typed over text you are writing at the computer, and a message is never typed twice.
+**Comment on a line.** Tap a line of a diff, write a note and tap **Send to agent**. The agent gets it as a
+normal message, for example `In src/app.rs:42 — use the existing helper here`; a path with spaces or quotes is
+put in double quotes. It goes the same way as a message from the composer: nothing is typed over text you are
+writing at the computer, and a message is never typed twice.
 
-**Commit and push** are off until you turn them on for a phone: Settings → **May commit and push**. Each phone
-decides for itself (the setting is stored with the phone on the computer; `kl devices` lists the phones that have
-it on, and revoking a phone removes it). With it on:
+**Commit and push** are off for every phone until you allow it **on the computer**:
 
-- Choose the files to include, write a message and tap **Commit**, then confirm. Only the chosen files are
-  committed; anything else, staged or not, stays as it was. Your git hooks run as usual (Kiteline never skips them);
-  if a hook stops the commit, its output is shown on the phone.
-- **Push** sends the current branch to its upstream, after you confirm. It never forces, and it refuses when the
-  branch has no upstream yet or HEAD is detached: push those once from the computer (`git push -u`).
+```
+kl devices                     # find the phone's id
+kl devices allow-commit <id>   # this phone may commit and push
+kl devices deny-commit <id>    # not any more
+```
 
-git runs with your own settings and the environment of the agent's terminal (or Kiteline's when the agent has
-stopped), so your SSH agent and credential helpers work, also from the background service. Just looking at changes
-never runs anything the repository's config asks for (no external diff tools, text conversions, filters or
-fsmonitor), so a repository can't run code on your computer because you opened its diff. Paths from the phone must
-be inside the repository: `..`, absolute paths and paths through a symbolic link are refused. Very long diffs are
-cut, with a note saying so.
+The phone cannot turn this on for itself (it shows the command instead); it can turn it off in Settings →
+**May commit and push**. Revoking a phone removes it too. For an allowed phone:
+
+- New files start unticked; changed files start ticked. Choose the files, write a message and tap **Commit**. The
+  confirm step lists the files by name. Only the chosen files are committed; anything else, staged or not, stays
+  as it was. Your git hooks run as usual (Kiteline never skips them); if a hook stops the commit, its output is
+  shown and the new files it had staged are unstaged again. A file with both staged and unstaged changes is
+  refused: commit it on the computer.
+- **Push** sends the current branch to the branch of the same name on its upstream remote, after you confirm. It
+  never forces. It refuses, and tells you to push from the computer, when HEAD is detached, the branch has no
+  upstream, its upstream has another name, or `branch.<name>.pushRemote` / `remote.pushDefault` points to another
+  remote.
+- If git takes too long it is stopped (3 minutes for a commit or push, hooks included). If it left
+  `.git/index.lock` behind, the message says so; Kiteline does not delete it, because another git may still be
+  running. Delete it on the computer once you are sure.
+
+A commit or push runs git with your own git config and with the login variables of the agent's terminal:
+among them `PATH`, `HOME`, `SSH_AUTH_SOCK` (your SSH agent), `GIT_ASKPASS`, `GIT_SSH_COMMAND`, the author
+variables, the proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`) and the certificate variables
+(`SSL_CERT_FILE`, `SSL_CERT_DIR`). Variables that would point git at another repository, index or config are
+dropped. Once the agent has stopped, git gets these variables from Kiteline's server instead; when that runs as
+the background service it may lack your SSH agent or proxy, so a push can fail then. Push from the computer in
+that case.
+
+Just looking at changes never runs anything the repository's config asks for: no external diff tools, text
+conversions, clean/smudge filters (also not a submodule's), fsmonitor or pager, and no network: a partial
+clone's missing files are not downloaded, and no ssh command or credential helper runs. Paths from the phone must
+be inside the repository: `..`, absolute paths, paths through a symbolic link and paths with control characters
+are refused.
