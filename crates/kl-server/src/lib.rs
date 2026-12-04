@@ -6,6 +6,7 @@
 pub mod api;
 pub mod auth;
 pub mod codex;
+pub mod git;
 pub mod hooks;
 pub mod newsession;
 pub mod push;
