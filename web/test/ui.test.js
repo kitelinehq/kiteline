@@ -839,7 +839,7 @@ try {
     return async (u, opts, real) => {
       const p = new URL(u).pathname;
       if (p === '/api/folders') return json(o.folders || FOLDERS);
-      if (p === '/api/sessions' && opts.method === 'POST') { o.posts.push(JSON.parse(opts.body)); await sleep(50); return json(o.reply.body, o.reply.status); }
+      if (p === '/api/sessions' && opts.method === 'POST') { o.posts.push(JSON.parse(opts.body)); await sleep(o.delay || 50); return json(o.reply.body, o.reply.status); }
       if (o.typeable && p === `/api/sessions/${ABC}` && (!opts.method || opts.method === 'GET')) {
         const b = await (await real(u, opts)).json();
         if (b.same) return json(b);
@@ -896,7 +896,8 @@ try {
     await until(() => $('.nf-status').textContent === 'Starting Codex…', 'starting status');
     assert.ok($('.newform button[type=submit]').disabled, 'no double start');
     await until(() => view() === 'detail', 'conversation opens');
-    assert.deepEqual(o.posts, [{ agent: 'codex', folder: '~/proj', prompt: 'Add a README' }]);
+    assert.deepEqual(o.posts.map(({ startId, ...p }) => p), [{ agent: 'codex', folder: '~/proj', prompt: 'Add a README' }]);
+    assert.match(o.posts[0].startId, /^[\w-]{8,64}$/, 'a start id, so a repeat never starts twice');
     assert.equal(w.location.search, `?s=${ABC}`);
     await until(() => $$('.log .msg').length, 'messages');
     // Without a first message, nothing is sent for it.
@@ -907,7 +908,9 @@ try {
     await until(() => view() === 'new' && $('#nf-folder'), 'sheet again');
     submit($('.newform'));
     await until(() => view() === 'detail' && $$('.log .msg').length, 'opened');
-    assert.deepEqual(o.posts[1], { agent: 'claude', folder: '/work/app' });
+    const { startId, ...second } = o.posts[1];
+    assert.deepEqual(second, { agent: 'claude', folder: '/work/app' });
+    assert.notEqual(startId, o.posts[0].startId, 'another start, another id');
     await sleep(200); // the list refresh after a start, so closing the window leaves nothing in flight
     dom.window.close();
     use(main);
@@ -922,20 +925,87 @@ try {
     submit($('.newform'));
     assert.equal($('.newform .err').textContent, 'Choose a folder.');
     assert.equal(o.posts.length, 0, 'nothing posted without a folder');
+    assert.equal($('#nf-folder').getAttribute('aria-invalid'), 'true');
     type($('#nf-folder'), '/etc');
+    assert.equal($('#nf-folder').getAttribute('aria-invalid'), null, 'editing clears the error state');
+    $('#nf-prompt').focus();
     submit($('.newform'));
     await until(() => /home folder/.test($('.newform .err').textContent), 'refusal shown');
     assert.equal($('.newform .err').getAttribute('role'), 'alert');
+    assert.equal($('#nf-folder').getAttribute('aria-invalid'), 'true', 'folder marked invalid');
+    assert.equal($('#nf-folder').getAttribute('aria-describedby'), 'nf-folder-hint nf-err', 'and described by the error');
+    assert.equal(doc.activeElement, $('#nf-folder'), 'focus goes to the folder');
     assert.equal(view(), 'new');
     assert.ok(!$('.newform button[type=submit]').disabled, 'Start enabled again');
     assert.equal($('#nf-folder').value, '/etc', 'what was typed stays');
     o.reply = { status: 201, body: { id: 'claude:abc', tmux: 't', attach: 'a', prompt: { error: "Can't see the agent's input line.", code: 'no_prompt' } } };
     $('#nf-prompt').value = 'Fix the flaky test';
     submit($('.newform'));
-    const ta = await until(() => view() === 'detail' && $('#msg'), 'composer');
+    let ta = await until(() => view() === 'detail' && $('#msg'), 'composer');
     assert.equal(ta.value, 'Fix the flaky test', 'the first message waits in the composer');
-    assert.equal($('.composer .err').textContent, "Started. The first message was not sent: Can't see the agent's input line.");
+    const NOTE = "Started. The first message was not sent: Can't see the agent's input line.";
+    assert.equal($('.composer .err').textContent, NOTE);
+    // The note stays (leaving and coming back) until the message is edited or sent.
+    $$('.composer .textbtn').find(b => b.textContent === 'Screen').click();
+    await until(() => view() === 'screen', 'screen view');
+    await back('detail');
+    ta = await until(() => view() === 'detail' && $('#msg'), 'composer again');
+    assert.equal($('.composer .err').textContent, NOTE, 'note still there');
+    type(ta, 'Fix the flaky test, please');
+    assert.equal($('.composer .err').textContent, '', 'editing clears it');
+    assert.equal(w.localStorage.getItem('kl_note_claude:abc'), null);
     w.localStorage.removeItem(`kl_draft_claude:abc`);
+    await sleep(200);
+    dom.window.close();
+    use(main);
+  });
+
+  await step('new session: the first message outcome comes on the event stream; a draft already there is kept', async () => {
+    const main = dom;
+    const o = { reply: { status: 201, body: { id: 'claude:abc', tmux: 't', attach: 'a', startId: 'x', prompt: { status: 'pending' } } }, typeable: true };
+    use(await open(`${BASE}/?new`, { stub: newStub(o) }));
+    await until(() => view() === 'new' && $('#nf-folder'), 'sheet');
+    w.localStorage.setItem('kl_draft_claude:abc', 'my own draft');
+    $('#nf-prompt').value = 'Explain the build';
+    submit($('.newform'));
+    const ta = await until(() => view() === 'detail' && $('#msg'), 'conversation');
+    assert.equal(ta.value, 'my own draft');
+    assert.equal($('.composer .err').textContent, '', 'nothing to say while it is on its way');
+    const startId = o.posts[0].startId;
+    w.__es.emit('start', JSON.stringify({ startId: 'someone-elses-start', id: 'claude:abc', prompt: { error: 'not this one', code: 'x' } }));
+    assert.equal($('.composer .err').textContent, '', "another start's outcome is ignored");
+    w.__es.emit('start', JSON.stringify({ startId, id: 'claude:abc', prompt: { error: 'The agent is showing a question with numbered choices. Answer it on the Screen view, then send your message.', code: 'needs_answer' } }));
+    assert.equal($('.composer .err').textContent, 'Started. The first message was not sent: The agent is showing a question with numbered choices. Answer it on the Screen view, then send your message.');
+    assert.equal(ta.value, 'my own draft', 'a draft already there is never overwritten');
+    w.localStorage.removeItem('kl_draft_claude:abc');
+    w.localStorage.removeItem('kl_note_claude:abc');
+    await sleep(200);
+    dom.window.close();
+    use(main);
+  });
+
+  await step('new session: a slow start says you can leave; leaving keeps the result (a toast opens it)', async () => {
+    const main = dom;
+    const o = { delay: 11000, typeable: true, reply: { status: 201, body: { id: 'claude:abc', tmux: 't', attach: 'a', startId: 'x', prompt: { error: 'Something is already in the input.', code: 'desk_typing' } } } };
+    use(await open(`${BASE}/`, { stub: newStub(o) }));
+    (await until(() => view() === 'list' && $('#new'), 'list')).click();
+    await until(() => view() === 'new' && $('#nf-folder'), 'sheet');
+    $('#nf-prompt').value = 'Tidy the imports';
+    submit($('.newform'));
+    await until(() => $('.nf-status').textContent === 'Still starting… You can leave this page: the session will appear in the list.', 'still starting', 12000);
+    await back('list');
+    const t = await until(() => visible($('#toast')) && /not sent/.test($('#toast').textContent) && $('#toast'), 'toast', 5000);
+    assert.equal(t.getAttribute('role'), 'status');
+    assert.equal(t.querySelector('span').textContent, 'Claude Code: the first message was not sent. It is waiting in the session.');
+    assert.equal(view(), 'list', 'stays where the person is');
+    assert.equal(w.localStorage.getItem('kl_draft_claude:abc'), 'Tidy the imports', 'the message is kept for the composer');
+    [...t.querySelectorAll('button')].find(b => b.textContent === 'Open').click();
+    await until(() => view() === 'detail' && $('#msg'), 'opened from the toast');
+    assert.equal($('#msg').value, 'Tidy the imports');
+    assert.equal($('.composer .err').textContent, 'Started. The first message was not sent: Something is already in the input.');
+    assert.ok(!visible($('#toast')), 'toast closed');
+    w.localStorage.removeItem('kl_draft_claude:abc');
+    w.localStorage.removeItem('kl_note_claude:abc');
     await sleep(200);
     dom.window.close();
     use(main);

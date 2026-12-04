@@ -800,9 +800,14 @@ function renderComposer() {
   ta.value = draft;
   // One line, growing to five, then it scrolls (the cap is in the CSS max-height).
   const grow = () => { ta.style.height = 'auto'; ta.style.height = `${ta.scrollHeight + 2}px`; };
-  ta.addEventListener('input', () => { grow(); try { localStorage.setItem(draftKey, ta.value); } catch { /* */ } });
   const err = h('p', { class: 'err', role: 'alert' });
-  if (app.startNote && app.startNote.id === id) { err.textContent = app.startNote.text; app.startNote = null; }
+  // Why a new session's first message did not go in: shown until it is edited or sent.
+  err.textContent = startNote(id);
+  ta.addEventListener('input', () => {
+    grow();
+    try { localStorage.setItem(draftKey, ta.value); } catch { /* */ }
+    if (startNote(id)) { setStartNote(id, ''); err.textContent = ''; }
+  });
   const send = h('button', { class: 'btn', type: 'submit' }, 'Send');
   const stop = h('button', { class: 'btn line', type: 'button', id: 'stop' }, ICON.stop(), 'Stop');
   stop.addEventListener('click', async () => {
@@ -832,6 +837,7 @@ function renderComposer() {
       if (r.ok) {
         app.dlv = { ...app.dlv, label: r.body.status === 'delivered' ? `Delivered ✓ ${clock(new Date())}` : 'Sent (not confirmed yet)' };
         if (sends.get(id) === pend) sends.delete(id);
+        setStartNote(id, '');
         // Anything typed while it was sending stays.
         try {
           if (ta.value === text) { ta.value = ''; localStorage.removeItem(draftKey); } else localStorage.setItem(draftKey, ta.value);
@@ -1287,9 +1293,14 @@ async function newSession(push = true) {
   input.addEventListener('input', mark);
   if (folders.length) { input.value = folders[0].path; mark(); }
   const prompt = h('textarea', { class: 'field', id: 'nf-prompt', rows: 3, placeholder: 'What should it do? You can also send this later.' });
-  const err = h('p', { class: 'err', role: 'alert' });
+  const err = h('p', { class: 'err', id: 'nf-err', role: 'alert' });
   const status = h('p', { class: 'nf-status', role: 'status' });
   const start = h('button', { class: 'btn wide', type: 'submit' }, 'Start');
+  const invalid = on => {
+    if (on) { input.setAttribute('aria-invalid', 'true'); input.setAttribute('aria-describedby', 'nf-folder-hint nf-err'); input.focus(); }
+    else { input.removeAttribute('aria-invalid'); input.setAttribute('aria-describedby', 'nf-folder-hint'); }
+  };
+  input.addEventListener('input', () => invalid(false));
   let busy = false;
   const form = h('form', {
     class: 'newform',
@@ -1297,28 +1308,47 @@ async function newSession(push = true) {
       e.preventDefault();
       if (busy) return;
       err.textContent = '';
+      invalid(false);
       const folder = input.value.trim();
-      if (!folder) { err.textContent = 'Choose a folder.'; input.focus(); return; }
+      if (!folder) { err.textContent = 'Choose a folder.'; invalid(true); return; }
       const text = prompt.value;
+      const body = { agent, folder, prompt: text.trim() ? text : undefined };
+      // The same start again (after no connection) keeps its id: the computer never starts it twice.
+      const same = JSON.stringify(body);
+      if (!app.newStart || app.newStart.same !== same) app.newStart = { same, id: newId() };
+      body.startId = app.newStart.id;
       busy = true; start.disabled = true;
       const name = (agents.find(a => a.id === agent) || {}).name || agent;
       status.textContent = `Starting ${name}…`;
-      const res = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ agent, folder, prompt: text.trim() ? text : undefined }) },
-        'No connection. Check whether it started before trying again.');
+      const slow = setTimeout(() => { status.textContent = 'Still starting… You can leave this page: the session will appear in the list.'; }, 10000);
+      const res = await api('/api/sessions', { method: 'POST', body: JSON.stringify(body) },
+        'No connection. Tap Start again: it will not start twice.');
+      clearTimeout(slow);
       busy = false; start.disabled = false; status.textContent = '';
-      if (app.view !== 'new') return;
-      if (!res.ok) { err.textContent = res.body.error || `Not started (${res.status})`; return; }
-      const id = res.body.id;
-      const p = res.body.prompt;
-      if (p && p.error) {
-        // Started, but the first message did not go in: keep it in the composer, say why.
-        try { localStorage.setItem(`kl_draft_${id}`, text); } catch { /* storage off */ }
-        app.startNote = { id, text: `Started. The first message was not sent: ${p.error}` };
+      // The person may have left the sheet meanwhile: the result still counts, and is told where they are.
+      const here = app.view === 'new' && form.isConnected;
+      if (!res.ok) {
+        if (!res.offline) app.newStart = null; // fixed and tried again: a new start
+        const why = res.body.error || `Not started (${res.status})`;
+        if (!here) { toast(`${name} did not start: ${why}`); return; }
+        err.textContent = why;
+        if (FOLDER_ERRORS.includes(res.body.code)) invalid(true);
+        return;
       }
-      // Opened from the list: Back returns there. From a direct link there is no list entry to go back to.
-      history.replaceState(history.state && history.state.new ? { s: id } : null, '', `/?s=${encodeURIComponent(id)}`);
+      app.newStart = null;
+      const id = res.body.id;
+      if (body.prompt) app.starts.set(body.startId, { id, text, name });
       loadSessions();
-      openSession(id, false);
+      if (here) {
+        // Opened from the list: Back returns there. From a direct link there is no list entry to go back to.
+        history.replaceState(history.state && history.state.new ? { s: id } : null, '', `/?s=${encodeURIComponent(id)}`);
+      } else toast(`${name} started in ${folder}.`, { label: 'Open', run: () => openSession(id) });
+      if (body.prompt) {
+        const p = res.body.prompt;
+        if (p && p.status !== 'pending') startOutcome(body.startId, p);
+        else checkStart(body.startId);
+      }
+      if (here) openSession(id, false);
     },
   },
   h('div', { class: 'nf' },
@@ -1331,6 +1361,58 @@ async function newSession(push = true) {
   h('div', { class: 'nf' }, h('label', { class: 'nf-label', for: 'nf-prompt', text: 'First message (optional)' }), prompt),
   h('div', { class: 'nf' }, err, status, start));
   show(title, form);
+}
+
+// ---------- New session: the first message's outcome, also after leaving the sheet ----------
+const FOLDER_ERRORS = ['no_folder', 'bad_folder', 'not_a_folder', 'folder_refused'];
+app.starts = new Map(); // startId → { id, text, name, timer } while the first message is on its way
+function startNote(id) { try { return localStorage.getItem(`kl_note_${id}`) || ''; } catch { return ''; } }
+function setStartNote(id, text) {
+  try { if (text) localStorage.setItem(`kl_note_${id}`, text); else localStorage.removeItem(`kl_note_${id}`); } catch { /* storage off */ }
+}
+
+// The event stream's `start` event, or /api/starts/<id>: delivered, or why not.
+function startOutcome(startId, prompt) {
+  const p = app.starts.get(startId);
+  if (!p || !prompt || prompt.status === 'pending') return;
+  app.starts.delete(startId);
+  clearTimeout(p.timer);
+  const open = app.view === 'detail' && app.detailId === p.id;
+  if (!prompt.error) { if (open) loadDetail(false); return; }
+  // Keep the message for the composer (never over a draft already there) and say why.
+  const key = `kl_draft_${p.id}`;
+  try { if (!localStorage.getItem(key)) localStorage.setItem(key, p.text); } catch { /* storage off */ }
+  setStartNote(p.id, `Started. The first message was not sent: ${prompt.error}`);
+  const ta = $('#msg'), err = $('.composer .err');
+  if (open && ta && err) {
+    if (!ta.value) { try { ta.value = localStorage.getItem(key) || ''; } catch { /* */ } ta.style.height = 'auto'; ta.style.height = `${ta.scrollHeight + 2}px`; }
+    err.textContent = startNote(p.id);
+  } else if (!open) toast(`${p.name}: the first message was not sent. It is waiting in the session.`, { label: 'Open', run: () => openSession(p.id) });
+}
+
+// Without the event stream (or if it missed it), ask now and then. Never starts anything.
+function checkStart(startId, n = 0) {
+  const p = app.starts.get(startId);
+  if (!p) return;
+  p.timer = setTimeout(async () => {
+    const r = await api(`/api/starts/${encodeURIComponent(startId)}`);
+    if (r.ok && r.body.prompt) startOutcome(startId, r.body.prompt);
+    else if (r.status === 404) app.starts.delete(startId);
+    if (app.starts.has(startId) && n < 12) checkStart(startId, n + 1);
+  }, 8000);
+}
+
+let toastTimer = 0;
+function toast(text, action) {
+  let el = $('#toast');
+  if (!el) { el = h('div', { class: 'toast', id: 'toast', role: 'status' }); document.body.append(el); }
+  clearTimeout(toastTimer);
+  const close = () => { el.hidden = true; el.replaceChildren(); };
+  el.replaceChildren(h('span', { text }),
+    action ? h('button', { class: 'textbtn', type: 'button', onclick: () => { close(); action.run(); } }, action.label) : null,
+    h('button', { class: 'textbtn', type: 'button', 'aria-label': 'Dismiss', onclick: close }, 'OK'));
+  el.hidden = false;
+  toastTimer = setTimeout(close, 15000);
 }
 
 // ---------- Navigation ----------
@@ -1377,6 +1459,11 @@ function listen() {
     app.gotEvent = true;
     if (app.poll) { clearInterval(app.poll); app.poll = null; }
     if (e.data !== app.v) loadSessions().then(() => app.view === 'detail' && loadDetail(false));
+  });
+  es.addEventListener('start', e => {
+    let v = null;
+    try { v = JSON.parse(e.data); } catch { /* not ours */ }
+    if (v && v.startId) startOutcome(v.startId, v.prompt);
   });
   es.addEventListener('approvals', e => {
     app.gotEvent = true;
