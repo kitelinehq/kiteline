@@ -59,8 +59,8 @@ async function loadChanges(c, keep) {
   if (!files.length) kids.push(h('p', { class: 'cnote', text: 'No changes: the files match the last commit.' }));
   else {
     kids.push(h('ul', { class: 'cfiles' }, files.map(f => {
-      const pick = b.mayCommit ? h('input', { type: 'checkbox', class: 'cpick', 'aria-label': `Include ${f.path} in the commit`, checked: c.pick.has(f.path) || null,
-        onchange: e => { if (e.target.checked) c.pick.add(f.path); else c.pick.delete(f.path); updateCommit(c); } }) : null;
+      const pick = b.mayCommit ? h('label', { class: 'cpickw' }, h('input', { type: 'checkbox', class: 'cpick', 'aria-label': `Include ${f.path} in the commit`, checked: c.pick.has(f.path) || null,
+        onchange: e => { if (e.target.checked) c.pick.add(f.path); else c.pick.delete(f.path); updateCommit(c); } })) : null;
       return h('li', {}, pick, h('button', { class: 'cfile', type: 'button', onclick: () => openChanges(c.id, true, f.path) },
         h('span', { class: `cst ${f.status}`, title: CH_WORD[f.status] || f.status, 'aria-label': CH_WORD[f.status] || f.status, text: CH_STATUS[f.status] || '?' }),
         h('span', { class: 'cpath', text: f.path }), countsEl(f)));

@@ -469,11 +469,16 @@ impl Repo {
             seen.insert(p.as_str());
         }
         let _busy = Busy::take(&self.root)?;
-        let mut add: Vec<OsString> = ["add", "-A", "--"].iter().map(OsString::from).collect();
-        add.extend(seen.iter().map(OsString::from));
-        let out = self.write(&add)?;
-        if !out.ok() {
-            return Err(failed("add_failed", "Staging the files failed.", &out));
+        // New files must be known to git first; `commit --only` takes every other chosen path (modified,
+        // deleted, already staged or a staged `git rm`) straight from the working tree.
+        let new: Vec<&str> = seen.iter().copied().filter(|p| changed[*p].status == "untracked").collect();
+        if !new.is_empty() {
+            let mut add: Vec<OsString> = ["add", "--"].iter().map(OsString::from).collect();
+            add.extend(new.iter().map(OsString::from));
+            let out = self.write(&add)?;
+            if !out.ok() {
+                return Err(failed("add_failed", "Staging the new files failed.", &out));
+            }
         }
         // `--only` (the default with paths): commit exactly these files; anything else staged stays staged.
         let mut commit: Vec<OsString> = ["commit", "--only", "-m"].iter().map(OsString::from).collect();
@@ -953,11 +958,13 @@ pub(crate) mod tests {
         t.write("staged-other.txt", "staged but not chosen\n");
         t.git(&["add", "staged-other.txt"]);
         fs::remove_file(t.root().join("gone.txt")).unwrap();
-        let v = t.repo().commit(&["a.txt".into(), "u.txt".into(), "gone.txt".into()], "Fix a\n\nfrom the phone").unwrap();
+        t.git(&["rm", "-q", "bin.dat"]); // a staged deletion
+        let chosen = ["a.txt", "u.txt", "gone.txt", "bin.dat"].map(String::from);
+        let v = t.repo().commit(&chosen, "Fix a\n\nfrom the phone").unwrap();
         assert!(marker.exists(), "the hook ran (no --no-verify)");
         assert_eq!(v["subject"], "Fix a");
         let files = t.git(&["show", "--name-status", "--format=", "HEAD"]);
-        assert_eq!(files, "M\ta.txt\nD\tgone.txt\nA\tu.txt\n");
+        assert_eq!(files, "M\ta.txt\nD\tbin.dat\nD\tgone.txt\nA\tu.txt\n");
         let left = t.repo().summary().unwrap();
         let left: HashSet<_> = left.files.iter().map(|f| (f.path.as_str(), f.staged)).collect();
         assert_eq!(left, HashSet::from([("other.txt", false), ("staged-other.txt", true)]));
