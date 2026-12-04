@@ -53,6 +53,8 @@ on:
         description: "Also upload the assets to a DRAFT release (creates no tag; delete it afterwards)"
         type: boolean
         default: false
+  # The same dry run from ci.yml: Run workflow > release_dry_run.
+  workflow_call:
   push:
     tags:
       - '**[0-9]+.[0-9]+.[0-9]+*'

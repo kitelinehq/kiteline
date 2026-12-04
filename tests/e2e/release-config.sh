@@ -92,6 +92,16 @@ if command -v ruby >/dev/null 2>&1; then
     && grep -Eq '^NFPM_VERSION=[0-9]+\.[0-9]+\.[0-9]+$' packaging/install-nfpm.sh && grep -Eq '^NFPM_SHA256=[0-9a-f]{64}$' packaging/install-nfpm.sh \
     && grep -q 'sha256sum -c' packaging/install-nfpm.sh \
     && ok "release-packages.yml: nfpm from a pinned release tarball, sha256 verified (packaging/install-nfpm.sh, no go install)" || bad "nfpm install not pinned+verified"
+  ruby -ryaml -e '
+    d = YAML.load_file(".github/workflows/ci.yml"); on = d["on"] || d[true]; i = on["workflow_dispatch"]["inputs"]; j = d["jobs"]
+    rd = j["release-dry-run"]; pt = j["package-tests"]
+    ok = i["release_dry_run"]["default"] == false && i["draft_release"]["default"] == false && i["package_tests_run_id"]["default"] == "" &&
+      rd["uses"] == "./.github/workflows/release.yml" && rd["if"] == "github.event_name == \x27workflow_dispatch\x27 && inputs.release_dry_run" &&
+      rd["permissions"] == { "contents" => "write", "actions" => "read" } && !rd.key?("secrets") &&
+      pt["uses"] == "./.github/workflows/package-tests.yml" && pt["if"].start_with?("github.event_name == \x27workflow_dispatch\x27 &&") &&
+      pt["with"]["run_id"] == "${{ inputs.package_tests_run_id }}"
+    exit(ok ? 0 : 1)' \
+    && ok "ci.yml: release dry run and package tests only on manual dispatch, off by default, no secrets" || bad "ci.yml release dry-run jobs"
   # Dry run: workflow_dispatch builds and tests everything but only a tag push publishes.
   ruby -ryaml -e '
     d = YAML.load_file(".github/workflows/release.yml"); on = d["on"] || d[true]; j = d["jobs"]
@@ -99,6 +109,7 @@ if command -v ruby >/dev/null 2>&1; then
     pk = j["custom-release-packages"]; host = j["host"]
     ok = on.key?("push") && on["push"]["tags"].is_a?(Array) &&
       disp && disp["inputs"]["draft_release"]["type"] == "boolean" && disp["inputs"]["draft_release"]["default"] == false &&
+      on.key?("workflow_call") &&
       plan["publishing"] == "${{ github.event_name == \x27push\x27 }}" &&
       plan["tag"].start_with?("${{ github.event_name == \x27push\x27 &&") &&
       j["build-local-artifacts"]["if"].include?("github.event_name == \x27workflow_dispatch\x27") &&

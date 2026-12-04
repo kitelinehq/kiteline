@@ -2,13 +2,29 @@ name: ci
 
 # Ubuntu (job linux) runs on every push and pull request. macOS (10x the minutes on a private repo), the
 # release-binary job (install.sh + systemd --user) and the release-config job run only on manual dispatch,
-# release tags (v*) and the nightly schedule.
+# release tags (v*) and the nightly schedule. On manual dispatch only, by input: release_dry_run builds the
+# whole release with cargo-dist (release.yml, publishes nothing) and runs the package install tests
+# (package-tests.yml: Homebrew, .deb, .rpm); package_tests_run_id re-runs only those tests on the artifacts of
+# an earlier run. A tag push runs the same release build and tests in release.yml before publishing.
 on:
   push:
     branches: [main]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_dry_run:
+        description: "Also build the release (cargo-dist, all 4 targets) and run the package install tests; publishes nothing"
+        type: boolean
+        default: false
+      draft_release:
+        description: "With release_dry_run: also upload the assets to a DRAFT release (creates no tag; delete it afterwards)"
+        type: boolean
+        default: false
+      package_tests_run_id:
+        description: "Only the package install tests, on the artifacts of this earlier run (run ID)"
+        type: string
+        default: ""
   schedule:
     - cron: '23 3 * * *'
 
@@ -169,3 +185,20 @@ jobs:
           dist --version
       - name: dist plan vs installer, workflows, packaging (fake nfpm)
         run: tests/e2e/release-config.sh
+
+  # The release pipeline as a dry run (see the top of this file and docs/release.md).
+  release-dry-run:
+    if: github.event_name == 'workflow_dispatch' && inputs.release_dry_run
+    permissions:
+      contents: write   # only used with draft_release (a draft release creates no tag)
+      actions: read
+    uses: ./.github/workflows/release.yml
+
+  package-tests:
+    if: github.event_name == 'workflow_dispatch' && inputs.package_tests_run_id != ''
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/package-tests.yml
+    with:
+      run_id: ${{ inputs.package_tests_run_id }}
