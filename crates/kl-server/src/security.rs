@@ -72,31 +72,55 @@ pub async fn harden(req: Request, next: Next) -> Response {
     res
 }
 
-/// Cross-site requests to the API are refused: `Origin` must be absent or match `Host`
-/// (or `X-Forwarded-Host` from a local proxy that rewrites `Host`).
+/// The `host[:port]` of a serialized origin (`scheme://host[:port]`), or `None` for anything else:
+/// the opaque origin `null`, a path, userinfo, or an empty host.
+fn origin_authority(origin: &str) -> Option<&str> {
+    let (scheme, rest) = origin.split_once("://")?;
+    if !matches!(scheme, "http" | "https") || rest.is_empty() || rest.contains(['/', '@', '?', '#', ' ']) {
+        return None;
+    }
+    Some(rest)
+}
+
+fn refuse(msg: &str) -> Response {
+    (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({ "error": msg }))).into_response()
+}
+
+/// Strict Origin check (CSRF defence; the session cookie is also `SameSite=Strict`).
+///
+/// - Every state-changing request (any method other than GET/HEAD, any path) must carry an `Origin`
+///   whose `host[:port]` equals `Host`, or `X-Forwarded-Host` when the socket is loopback (Tailscale
+///   Serve / our tunnel rewrite or forward the host). A missing Origin, `Origin: null` or any other
+///   origin gets 403. Browsers send Origin on every same-origin `fetch()` POST/PUT/DELETE.
+/// - API reads (`/api/` GET/HEAD) that carry an Origin must match too; without one they pass
+///   (plain navigations and `curl` health checks send none).
+///
+/// There is no exception for local tools: the `kl` CLI only reads `GET /api/health` over HTTP, and
+/// agent hooks talk to the daemon over the 0600 Unix socket (`hooks.rs`), never over HTTP.
 pub async fn same_origin(req: Request, next: Next) -> Response {
-    if req.uri().path().starts_with("/api/") {
-        if let Some(origin) = req.headers().get(header::ORIGIN) {
-            let hv = |n: header::HeaderName| req.headers().get(n).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
-            let host = hv(header::HOST);
-            let peer = req
-                .extensions()
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|c| c.0)
-                .or_else(|| req.extensions().get::<axum::extract::connect_info::MockConnectInfo<SocketAddr>>().map(|m| m.0));
-            let from_loopback = peer.is_some_and(|p| p.ip().is_loopback());
-            let fwd_host = if from_loopback { hv(header::HeaderName::from_static("x-forwarded-host")) } else { String::new() };
-            let origin_host = origin.to_str().ok().and_then(|o| o.split_once("://").map(|(_, rest)| rest.trim_end_matches('/')));
-            let ok = origin_host.is_some_and(|o| (!host.is_empty() && o == host) || (!fwd_host.is_empty() && o == fwd_host));
-            if !ok {
-                return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"error": "cross-origin request refused"}))).into_response();
-            }
-        } else if req.method() != Method::GET && req.method() != Method::HEAD {
-            // Browsers always send Origin on POST/DELETE; scripts without it must still be same-site.
-            let site = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok());
-            if matches!(site, Some("cross-site") | Some("same-site")) {
-                return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"error": "cross-site request refused"}))).into_response();
-            }
+    let writes = req.method() != Method::GET && req.method() != Method::HEAD;
+    let api = req.uri().path().starts_with("/api/");
+    let origin = req.headers().get(header::ORIGIN).map(|o| o.to_str().unwrap_or(""));
+    if writes || (api && origin.is_some()) {
+        let Some(origin) = origin else { return refuse("missing Origin header: request refused") };
+        let hv = |n: &'static str| req.headers().get(n).and_then(|h| h.to_str().ok()).unwrap_or("");
+        // HTTP/2 (the LAN HTTPS listener) carries the host in `:authority`, i.e. the URI, not in `Host`.
+        let host = match hv("host") {
+            "" => req.uri().authority().map_or("", |a| a.as_str()),
+            h => h,
+        };
+        let peer = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0)
+            .or_else(|| req.extensions().get::<axum::extract::connect_info::MockConnectInfo<SocketAddr>>().map(|m| m.0));
+        let from_loopback = peer.is_some_and(|p| p.ip().is_loopback());
+        let fwd_host = if from_loopback { hv("x-forwarded-host") } else { "" };
+        let ok = origin_authority(origin).is_some_and(|o| {
+            (!host.is_empty() && o.eq_ignore_ascii_case(host)) || (!fwd_host.is_empty() && o.eq_ignore_ascii_case(fwd_host))
+        });
+        if !ok {
+            return refuse("cross-origin request refused");
         }
     }
     next.run(req).await
@@ -170,5 +194,58 @@ mod tests {
         assert_eq!(call("https://kiteline-mac.tail1234.ts.net").await.unwrap().status(), StatusCode::OK);
         assert_eq!(call("https://evil.example").await.unwrap().status(), StatusCode::FORBIDDEN);
         assert_eq!(call("https://other-mac.tail1234.ts.net").await.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn origin_authority_only_accepts_serialized_http_origins() {
+        assert_eq!(origin_authority("https://kl.test"), Some("kl.test"));
+        assert_eq!(origin_authority("http://127.0.0.1:4390"), Some("127.0.0.1:4390"));
+        for bad in ["null", "", "kl.test", "https://", "https://kl.test/", "https://a@kl.test", "file://kl.test", "https://kl.test?x"] {
+            assert_eq!(origin_authority(bad), None, "{bad}");
+        }
+    }
+
+    /// Writes without Origin used to pass unless `Sec-Fetch-Site` said cross-site.
+    #[tokio::test]
+    async fn writes_need_a_matching_origin() {
+        use axum::body::Body;
+        use axum::routing::post;
+        use tower::ServiceExt;
+        let app = |peer: &str| {
+            axum::Router::new()
+                .route("/api/x", post(|| async { "ok" }).get(|| async { "ok" }))
+                .route("/x", post(|| async { "ok" }))
+                .layer(axum::middleware::from_fn(same_origin))
+                .layer(axum::extract::connect_info::MockConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+        };
+        let send = |peer: &str, method: &str, path: &str, hs: &[(&str, &str)]| {
+            let mut b = axum::http::Request::builder().method(method).uri(path).header(header::HOST, "127.0.0.1:4390");
+            for (k, v) in hs {
+                b = b.header(*k, *v);
+            }
+            app(peer).oneshot(b.body(Body::empty()).unwrap())
+        };
+        let lo = "127.0.0.1:1";
+        let st = |r: Result<Response, std::convert::Infallible>| r.unwrap().status();
+        assert_eq!(st(send(lo, "POST", "/api/x", &[]).await), StatusCode::FORBIDDEN, "no Origin");
+        assert_eq!(st(send(lo, "POST", "/x", &[]).await), StatusCode::FORBIDDEN, "no Origin, outside /api");
+        assert_eq!(st(send(lo, "POST", "/api/x", &[("sec-fetch-site", "same-origin")]).await), StatusCode::FORBIDDEN);
+        assert_eq!(st(send(lo, "POST", "/api/x", &[("origin", "null")]).await), StatusCode::FORBIDDEN);
+        assert_eq!(st(send(lo, "POST", "/api/x", &[("origin", "http://127.0.0.1:4391")]).await), StatusCode::FORBIDDEN, "other port");
+        assert_eq!(st(send(lo, "POST", "/api/x", &[("origin", "http://127.0.0.1:4390")]).await), StatusCode::OK);
+        assert_eq!(st(send(lo, "POST", "/x", &[("origin", "http://127.0.0.1:4390")]).await), StatusCode::OK);
+        let fwd = [("origin", "https://box.example.ts.net"), ("x-forwarded-host", "box.example.ts.net")];
+        assert_eq!(st(send(lo, "POST", "/api/x", &fwd).await), StatusCode::OK, "local proxy");
+        assert_eq!(st(send("192.0.2.7:1", "POST", "/api/x", &fwd).await), StatusCode::FORBIDDEN, "forwarded host from the network");
+        assert_eq!(st(send(lo, "GET", "/api/x", &[]).await), StatusCode::OK, "reads need no Origin");
+        // HTTP/2: no Host header, the authority is in the URI.
+        let h2 = |origin: &str| {
+            let req =
+                axum::http::Request::post("https://192.168.1.5:4391/api/x").header(header::ORIGIN, origin).body(Body::empty()).unwrap();
+            app("192.168.1.9:1").oneshot(req)
+        };
+        assert_eq!(st(h2("https://192.168.1.5:4391").await), StatusCode::OK, "HTTP/2 same origin");
+        assert_eq!(st(h2("https://evil.example").await), StatusCode::FORBIDDEN, "HTTP/2 other origin");
+        assert_eq!(st(send(lo, "GET", "/api/x", &[("origin", "https://evil.example")]).await), StatusCode::FORBIDDEN);
     }
 }

@@ -213,6 +213,82 @@ async fn cross_origin_and_headers() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
+/// Every state-changing route refuses a missing, `null` or foreign Origin, even with a valid approved
+/// cookie, from loopback and from the network; the same request with the right Origin gets through.
+#[tokio::test]
+async fn strict_origin_on_every_state_changing_route() {
+    let e = env();
+    e.files.set_password("correct horse").unwrap();
+    let code = e.files.new_pair_code().unwrap();
+    let net = svc(&e.app, "203.0.113.40:4000");
+    let (s, h, _) = call(&net, post("/api/auth", json!({"password":"correct horse","pairCode":code}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let c = cookie_from(&h);
+    let routes = [
+        ("POST", "/api/auth"),
+        ("POST", "/api/sessions/claude:abc/send"),
+        ("POST", "/api/sessions/claude:abc/key"),
+        ("POST", "/api/sessions/claude:abc/takeover"),
+        ("POST", "/api/approvals/x"),
+        ("PUT", "/api/push/subscription"),
+        ("DELETE", "/api/push/subscription"),
+        ("PUT", "/api/push/settings"),
+        ("POST", "/api/push/test"),
+        ("POST", "/api/presence"),
+        ("POST", "/"),
+        ("PATCH", "/api/sessions"),
+        ("POST", "/api/auth/logout"), // last: it signs the cookie out
+    ];
+    let mk = |m: &str, p: &str, origin: Option<&str>, site: Option<&str>| {
+        let mut b = Request::builder()
+            .method(m)
+            .uri(p)
+            .header(header::HOST, "kl.test")
+            .header(header::COOKIE, format!("kl_session={c}"))
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(o) = origin {
+            b = b.header(header::ORIGIN, o);
+        }
+        if let Some(s) = site {
+            b = b.header("sec-fetch-site", s);
+        }
+        b.body(Body::from("{}")).unwrap()
+    };
+    for peer in ["127.0.0.1:4000", "203.0.113.40:4000"] {
+        let r = svc(&e.app, peer);
+        for (m, p) in routes {
+            for (origin, site) in [
+                (None, None),
+                (None, Some("same-origin")),
+                (None, Some("none")),
+                (Some("null"), None),
+                (Some("https://evil.example"), None),
+                (Some("https://kl.test.evil.example"), None),
+                (Some("https://evil.example/https://kl.test"), None),
+                (Some("https://kl.test/"), None),
+                (Some("https://user@kl.test"), None),
+                (Some("ftp://kl.test"), None),
+                (Some("kl.test"), None),
+                (Some(""), None),
+            ] {
+                let (s, _, b) = call(&r, mk(m, p, origin, site)).await;
+                assert_eq!(s, StatusCode::FORBIDDEN, "{peer} {m} {p} origin={origin:?} sec-fetch-site={site:?}: {b}");
+            }
+        }
+    }
+    // Same origin passes the check (whatever the handler then says).
+    let r = svc(&e.app, "203.0.113.40:4000");
+    for (m, p) in routes {
+        let (s, _, b) = call(&r, mk(m, p, Some("https://kl.test"), None)).await;
+        assert!(b.get("error").and_then(Value::as_str).is_none_or(|e| !e.contains("refused")), "{m} {p}: {s} {b}");
+    }
+    // Reads: no Origin is fine (navigations, health checks); a foreign one is not.
+    let mut req = get("/api/sessions", None);
+    req.headers_mut().insert(header::ORIGIN, "null".parse().unwrap());
+    assert_eq!(call(&r, req).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&r, get("/api/health", None)).await.0, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn web_app_serves_fonts_and_styles() {
     let e = env();
