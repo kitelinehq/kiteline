@@ -48,8 +48,10 @@ a menu with the same code.
 
 Before an agent has written its transcript (Codex writes none until the first message), it is listed as
 "New session" under an id made from its process (`codex:new-<pid>-<start>`); once the transcript exists, the
-session takes the agent's own id and the earlier id keeps opening it. A start never takes an agent for a
-session that was already listed before it started (for example an older Codex session in the same folder).
+session takes the agent's own id, and the earlier id keeps opening it on that server (it remembers the last
+64 of these, until it restarts). A start never takes an agent for a session that was already listed before
+it started (for example an older Codex session in the same folder), unless the agent itself says it runs
+that session (an older session resumed in the new pane).
 
 | Error code | Status | Meaning |
 |---|---|---|
@@ -66,7 +68,9 @@ session that was already listed before it started (for example an older Codex se
 
 Every failure after tmux started (`exited`, `not_listed`, an internal error, `kl new` interrupted with Ctrl-C
 before the agent was listed) closes that `kl-new-*` tmux session, so nothing is left running. Each request,
-start and refusal is logged with the device id, the folder and the tmux session name.
+start and refusal is logged with the device id; requests also with the folder (its first 200 characters),
+starts with the tmux session name. Refusals and first-message failures are logged by code and status only,
+never their text (it can quote what was typed at the desk).
 
 `GET /api/folders` gives the phone's folder picker: up to 20 folders of your sessions, most recent first,
 without repeats, only folders that would be accepted (`{"folders": [{"path", "label"}], "agents": [{"id",
@@ -102,10 +106,15 @@ Defaults: the first installed agent, the current folder (a relative `--folder` i
 folder, `~` is your home folder). Prints the tmux session name and the session id, and whether the first
 message was delivered. Ctrl-C before the agent is listed closes its tmux session.
 
+With Kiteline's server running separately (`kl serve` or the background service), the server lists a Codex
+started by `kl new` only once it has a transcript, that is after its first message: the server didn't start
+that pane, so it has no placeholder for it.
+
 ## What is tested
 
 The model-free tests (`crates/kl-server/tests/new_session.rs`, `tests/e2e/new-session.sh`, the New session
-cases in `web/test/ui.test.js`) cover everything above with the fake agents and a stand-in tmux: both agents,
+cases in `web/test/ui.test.js`) cover the start paths described here with the fake agents and a stand-in tmux
+(the log contents are not tested): both agents,
 the environment the agent gets (checked from inside the agent), a bash login shell with a noisy `.bashrc`,
 the trust question, Codex before its transcript exists, closing tmux after failures, the limits and `kl new`.
 Not yet run with the real Claude Code and Codex: their own first-run screens (the real trust question and
