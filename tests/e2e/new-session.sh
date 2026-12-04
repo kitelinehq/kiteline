@@ -60,11 +60,12 @@ for _ in $(seq 1 50); do curl -s "$B/api/health" >/dev/null && break; sleep 0.2;
 PC=$("$KL" pair --url "$B" | grep -o 'pair=[A-Za-z0-9_-]*' | cut -d= -f2)
 [ "$(code /api/sessions '{"agent":"claude","folder":"~/proj"}')" = 401 ] && ok "not signed in → 401" || bad "unauthenticated start allowed"
 post /api/auth "{\"password\":\"\",\"pairCode\":\"$PC\"}" | grep -q approved && ok "phone signed in" || { bad "sign-in"; exit 1; }
-api -N "$B/api/events" > "$W/events.log" 2>/dev/null & ESPID=$!
+# Reads the cookie jar only: a second writer of the jar could race the requests below.
+curl -s -N -b "$JAR" "$B/api/events" > "$W/events.log" 2>/dev/null & ESPID=$!
 
 F=$(api "$B/api/folders")
 [ "$(printf '%s' "$F" | field agents)" = '[{"id": "claude", "name": "Claude Code"}, {"id": "codex", "name": "Codex"}]' ] && ok "installed agents offered" || bad "folders: $F"
-c=$(api -o /dev/null -w '%{http_code}' -H 'Host: rebind.example' "$B/api/folders")
+c=$(curl -s -b "$JAR" -o /dev/null -w '%{http_code}' -H 'Host: rebind.example' "$B/api/folders")
 [ "$c" = 421 ] && ok "foreign Host → 421" || bad "foreign Host → $c"
 
 c=$(code /api/sessions '{"agent":"claude","folder":"~/escape"}')

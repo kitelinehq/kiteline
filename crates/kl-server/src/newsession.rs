@@ -245,15 +245,43 @@ impl Launcher {
         let mut panes = self.panes.lock().unwrap();
         let ours = |p: &Pane, a: &kl_platform::AgentProc| a.harness == p.harness && a.info.tty == p.tty && a.info.start + 1 >= p.launched;
         panes.retain(|p| p.at.elapsed() < self.list_timeout + Duration::from_secs(30) || probe.agents.iter().any(|a| ours(p, a)));
+        let new_pid = |pid: i32| panes.iter().any(|p| probe.agents.iter().any(|a| a.info.pid == pid && ours(p, a)));
         for p in panes.iter() {
             for a in probe.agents.iter().filter(|a| ours(p, a)) {
                 let (pid, start) = (a.info.pid, a.info.start);
-                for s in sessions.iter_mut().filter(|s| s.pid == Some(pid) && p.before.contains(&s.id)) {
-                    tracing::debug!(session = %s.id, pid, "new session: not tying the new agent to an older session");
-                    s.live_state = LiveState::History;
-                    s.pid = None;
-                    s.pid_start = None;
-                    s.tty.clear();
+                let older: Vec<usize> =
+                    (0..sessions.len()).filter(|&i| sessions[i].pid == Some(pid) && p.before.contains(&sessions[i].id)).collect();
+                for i in older {
+                    tracing::debug!(session = %sessions[i].id, pid, "new session: not tying the new agent to an older session");
+                    // The folder guess picked the new agent; the older session's own agent, if it still runs, is
+                    // another process in that folder that no session holds.
+                    let used: HashSet<i32> = sessions.iter().filter_map(|s| s.pid).collect();
+                    let s = &sessions[i];
+                    let own = probe.agents.iter().find(|o| {
+                        o.harness == s.harness
+                            && !used.contains(&o.info.pid)
+                            && !new_pid(o.info.pid)
+                            && s.updated_at.timestamp() + 5 >= o.info.start as i64
+                            && o.info.cwd.as_deref().is_some_and(|c| same_dir(c, &s.cwd))
+                    });
+                    let s = &mut sessions[i];
+                    match own {
+                        Some(o) => {
+                            s.live_state = match (s.harness, &s.file) {
+                                (Harness::Codex, Some(f)) => kl_parsers::codex::work_state(f),
+                                _ => LiveState::Open,
+                            };
+                            s.pid = Some(o.info.pid);
+                            s.pid_start = Some(o.info.start);
+                            s.tty = o.info.tty.clone();
+                        }
+                        None => {
+                            s.live_state = LiveState::History;
+                            s.pid = None;
+                            s.pid_start = None;
+                            s.tty.clear();
+                        }
+                    }
                     s.live_exact = false;
                 }
                 let at = chrono::DateTime::from_timestamp(start as i64, 0).unwrap_or_else(chrono::Utc::now);
@@ -282,6 +310,10 @@ impl Launcher {
             }
         }
     }
+}
+
+fn same_dir(a: &Path, b: &str) -> bool {
+    !b.is_empty() && (a == Path::new(b) || a.canonicalize().ok().zip(Path::new(b).canonicalize().ok()).is_some_and(|(x, y)| x == y))
 }
 
 fn expand_tilde(p: &Path, home: &Path) -> PathBuf {
@@ -583,6 +615,9 @@ pub fn launch(app: &App, p: &Plan) -> Result<(Started, KillGuard), Refused> {
     let env = agent_env(std::env::vars_os(), &p.program);
     let env_file = crate::takeover::write_env_file(&app.paths.data, &env)
         .map_err(|e| refuse(500, "env_file", format!("Can't save the environment: {e}")))?;
+    if app.snapshot.read().unwrap().scanned_at.is_none() {
+        app.rescan(); // `kl new`: nothing scanned yet, and the new agent must not be taken for a listed session
+    }
     let before: HashSet<String> = app.snapshot.read().unwrap().sessions.iter().map(|s| s.id.clone()).collect();
     let launched = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let mut cmd = tmux_cmd(&p.tmux);
@@ -993,15 +1028,22 @@ mod tests {
         let probe = LiveProbe {
             agents: vec![
                 agent(42, Harness::Codex, "ttys009", 1_001, "/w/app"),
-                agent(43, Harness::Codex, "ttys009", 900, "/w/app"), // started before the launch: not ours
-                agent(44, Harness::Codex, "ttys002", 1_001, "/w/app"), // another terminal
+                agent(43, Harness::Codex, "ttys009", 900, "/w/other"), // started before the launch: not ours
+                agent(44, Harness::Codex, "ttys002", 1_001, "/w/other"), // another terminal
             ],
             ..Default::default()
         };
-        let mut sessions = vec![older];
+        let mut sessions = vec![older.clone()];
         l.place_new_panes(&mut sessions, &probe);
         assert_eq!(sessions[0].live_state, LiveState::History, "the older session is not the new agent");
         assert_eq!(sessions[0].pid, None);
+        // If the older session's own agent still runs in that folder, it gets it back.
+        let mut with_own = probe.clone();
+        with_own.agents.push(agent(41, Harness::Codex, "ttys001", 500, "/w/app"));
+        let mut both = vec![older];
+        l.place_new_panes(&mut both, &with_own);
+        assert_eq!((both[0].live_state, both[0].pid, both[0].tty.as_str()), (LiveState::Open, Some(41), "ttys001"));
+        assert_eq!(both[1].id, "codex:new-42-1001");
         assert_eq!(sessions.len(), 2);
         let ph = &sessions[1];
         assert_eq!((ph.id.as_str(), ph.title.as_str(), ph.cwd.as_str()), ("codex:new-42-1001", "New session", "/w/app"));
