@@ -1,5 +1,5 @@
 /* Kiteline phone app: the Changes view (files list, diff, comment on a line, commit and push) and the
-   "May commit and push" switch in Settings. Same tokens as styles.css; diff lines are mono, + and − are spelled
+   "May commit and push" setting in Settings. Same tokens as styles.css; diff lines are mono, + and − are spelled
    out next to the colour so the change never depends on colour alone. */
 
 :root {
@@ -53,6 +53,11 @@
 .cacts .btn:disabled { opacity: .5; cursor: default; }
 .cconfirm { flex-basis: 100%; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-box); background: var(--sheet); }
 .cconfirm p { margin: 0; font-size: 14px; line-height: 20px; }
+.cconfirm-files { margin: 8px 0 0; padding: 0 0 0 18px; font: 400 12px/18px var(--mono); overflow-wrap: anywhere; }
+.cconfirm-files .more { list-style: none; margin-left: -18px; color: var(--muted); font-family: var(--sans); }
+.cwarn { color: var(--ink); }
+.cstatus:focus { outline: none; }
+.cstatus:focus-visible { outline: 2px solid var(--ink); outline-offset: 4px; }
 .cstatus { margin: 12px 16px 0; font-size: 14px; line-height: 20px; }
 .cstatus:empty { display: none; }
 .cstatus p { margin: 0; }
@@ -77,15 +82,9 @@
 .ccomment .cstatus { margin: 8px 0 0; }
 .cstatus.err { color: var(--danger); }
 
-/* ---------- Settings: switch ---------- */
-/* A 60x48 target; the drawn track is 52x32. */
-.switch { flex: none; position: relative; width: 60px; height: 48px; margin-right: -4px; padding: 0; border: 0; border-radius: var(--r-ctl); background: none; cursor: pointer; }
-.switch::before { content: ""; position: absolute; top: 8px; left: 4px; width: 52px; height: 32px; box-sizing: border-box; border: 1px solid var(--field-line); border-radius: 999px; background: var(--raised); }
-.switch::after { content: ""; position: absolute; top: 12px; left: 8px; width: 24px; height: 24px; border-radius: 50%; background: var(--muted); }
-.switch[aria-checked="true"]::before { background: var(--ink); border-color: var(--ink); }
-.switch[aria-checked="true"]::after { left: 28px; background: var(--page); }
-.switch:disabled { opacity: .6; }
+/* ---------- Settings: May commit and push ---------- */
+.set li.mc .st { font: 400 12px/16px var(--mono); font-weight: 400; color: var(--muted); }
+.set li.mc .btn { flex: none; }
 @media (prefers-reduced-motion: no-preference) {
-  .switch::after { transition: left 120ms ease-out; }
   .stab, .cfile, .diff button.dl { transition: background-color 120ms ease-out; }
 }

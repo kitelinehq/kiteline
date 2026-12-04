@@ -53,7 +53,10 @@ async function loadChanges(c, keep) {
   const refresh = h('button', { class: 'textbtn', type: 'button', onclick: () => loadChanges(c) }, 'Refresh');
   const kids = [h('div', { class: 'figbar cbar' }, h('span', { class: 'cwhere', text: `${b.folder} · ${where} ${track}` }), refresh)];
   const files = b.files || [];
-  c.pick = c.pick || new Set(files.map(f => f.path));
+  // A changed tracked file starts chosen when it first shows up; a new file (maybe build output or a secret) only
+  // when ticked. A choice made on the phone is kept across refreshes.
+  if (!c.pick) { c.pick = new Set(); c.seen = new Set(); }
+  for (const f of files) if (!c.seen.has(f.path)) { c.seen.add(f.path); if (preselect(f)) c.pick.add(f.path); }
   for (const p of [...c.pick]) if (!files.some(f => f.path === p)) c.pick.delete(p);
   kids.push(h('div', { class: 'head' }, 'Changed files', h('span', { class: 'n', text: String(files.length + (b.moreFiles || 0)) })));
   if (!files.length) kids.push(h('p', { class: 'cnote', text: 'No changes: the files match the last commit.' }));
@@ -67,24 +70,29 @@ async function loadChanges(c, keep) {
     })));
     if (b.moreFiles) kids.push(h('p', { class: 'cnote', text: `And ${b.moreFiles} more files: see them on the computer.` }));
   }
+  if (b.incomplete) kids.push(h('p', { class: 'cnote cwarn', text: 'This list may be incomplete: git’s answer was too long, or the line counts could not be read. See the rest on the computer.' }));
+  if (b.skipped) kids.push(h('p', { class: 'cnote cwarn', text: `${b.skipped === 1 ? '1 changed file has a name' : `${b.skipped} changed files have names`} the phone can’t show safely (unusual characters): see ${b.skipped === 1 ? 'it' : 'them'} on the computer.` }));
   kids.push(...actions(c, b, files, keep));
   c.body.replaceChildren(...kids);
   updateCommit(c);
 }
 
-// Commit and push, each behind a confirm step. Off for a phone without "May commit and push".
+const preselect = f => f.status !== 'untracked' && f.status !== 'conflict' && !(f.staged && f.unstaged);
+
+// Commit and push, each behind a confirm step. Off for a phone not allowed on the computer.
 function actions(c, b, files, keep) {
   const out = [];
   if (!b.mayCommit) {
-    if (files.length || b.ahead) out.push(h('p', { class: 'cnote', text: 'To commit and push from this phone, turn on “May commit and push” in Settings.' }));
+    if (files.length || b.ahead) out.push(h('p', { class: 'cnote', text: 'To commit and push from this phone, allow it on your computer:' }), desk(b.allowCommand || 'kl devices allow-commit <id>'));
     return out;
   }
-  const status = c.status = keep && c.status ? c.status : h('div', { class: 'cstatus', role: 'status' });
+  // Focused after a commit or push, so a screen reader reads the outcome and the view shows it.
+  const status = c.status = keep && c.status ? c.status : h('div', { class: 'cstatus', role: 'status', tabindex: '-1' });
   if (files.length) {
     const ta = c.msg = h('textarea', { id: 'cmsg', class: 'field', rows: 2, placeholder: 'What changed and why' });
     ta.value = (keep && c.draft) || '';
     ta.addEventListener('input', () => { c.draft = ta.value; });
-    const go = c.commitBtn = h('button', { class: 'btn', type: 'button', onclick: () => confirmStep(c, row, commitLabel(c), 'Commit', () => doCommit(c)) });
+    const go = c.commitBtn = h('button', { class: 'btn', type: 'button', onclick: () => confirmStep(c, row, commitLabel(c), 'Commit', () => doCommit(c), [...c.pick]) });
     const row = h('div', { class: 'cacts' }, go);
     out.push(h('div', { class: 'head' }, 'Commit'), h('div', { class: 'cform' }, h('label', { class: 'vh', for: 'cmsg', text: 'Commit message' }), ta, row));
   }
@@ -107,13 +115,22 @@ function updateCommit(c) {
   c.commitBtn.disabled = !n;
 }
 
-// Replace a button row with "question · Cancel · Do it" until answered.
-function confirmStep(c, row, question, verb, run) {
+// The files a commit will take, by name: all of a short list; a long one ends "and N more".
+const CONFIRM_FILES = 8;
+function fileList(paths) {
+  const shown = paths.length > CONFIRM_FILES ? paths.slice(0, CONFIRM_FILES - 1) : paths;
+  const items = shown.map(p => h('li', { text: p }));
+  if (shown.length < paths.length) items.push(h('li', { class: 'more', text: `and ${paths.length - shown.length} more` }));
+  return h('ul', { class: 'cconfirm-files', 'aria-label': 'Files to commit' }, items);
+}
+
+// Replace a button row with "question · (files) · Cancel · Do it" until answered.
+function confirmStep(c, row, question, verb, run, files) {
   if (c.msg && verb === 'Commit' && !c.msg.value.trim()) { setStatus(c, 'Write a commit message first.', true); c.msg.focus(); return; }
   const before = [...row.childNodes];
   const yes = h('button', { class: 'btn', type: 'button' }, verb);
   const no = h('button', { class: 'btn line', type: 'button' }, 'Cancel');
-  const box = h('div', { class: 'cconfirm', role: 'group', 'aria-label': `Confirm ${verb.toLowerCase()}` }, h('p', { text: question }), h('div', { class: 'cacts' }, no, yes));
+  const box = h('div', { class: 'cconfirm', role: 'group', 'aria-label': `Confirm ${verb.toLowerCase()}` }, h('p', { text: question }), files ? fileList(files) : null, h('div', { class: 'cacts' }, no, yes));
   no.addEventListener('click', () => { row.replaceChildren(...before); before[0].focus(); });
   yes.addEventListener('click', async () => { yes.disabled = true; no.disabled = true; setStatus(c, `${verb === 'Push' ? 'Pushing' : 'Committing'}…`); await run(); });
   row.replaceChildren(box);
@@ -126,6 +143,12 @@ function setStatus(c, text, bad, output) {
   c.status.replaceChildren(h('p', { class: bad ? 'err' : 'cok', text }), ...out);
 }
 
+// After a commit or push the list is redrawn; focus goes to the outcome (not lost on a removed button).
+function showOutcome(c, text, bad, output) {
+  setStatus(c, text, bad, output);
+  if (c.status && c.status.isConnected) c.status.focus({ preventScroll: false });
+}
+
 async function doCommit(c) {
   const paths = [...c.pick];
   const r = await api(`/api/sessions/${encodeURIComponent(c.id)}/commit`, { method: 'POST', body: JSON.stringify({ message: c.msg.value, paths, confirm: true }) });
@@ -134,10 +157,10 @@ async function doCommit(c) {
     c.draft = '';
     c.pick = null;
     await loadChanges(c, true);
-    setStatus(c, `Committed ${r.body.commit} “${r.body.subject}”.`);
+    showOutcome(c, `Committed ${r.body.commit} “${r.body.subject}”.`);
   } else {
     await loadChanges(c, true);
-    setStatus(c, r.body.error || `Not committed (${r.status}).`, true, r.body.output);
+    showOutcome(c, r.body.error || `Not committed (${r.status}).`, true, r.body.output);
   }
 }
 
@@ -145,8 +168,8 @@ async function doPush(c) {
   const r = await api(`/api/sessions/${encodeURIComponent(c.id)}/push`, { method: 'POST', body: JSON.stringify({ confirm: true }) });
   if (!here(c)) return;
   await loadChanges(c, true);
-  if (r.ok) setStatus(c, `Pushed to ${r.body.upstream}.`);
-  else setStatus(c, r.body.error || `Not pushed (${r.status}).`, true, r.body.output);
+  if (r.ok) showOutcome(c, `Pushed to ${r.body.upstream}.`);
+  else showOutcome(c, r.body.error || `Not pushed (${r.status}).`, true, r.body.output);
 }
 
 // ---------- One file's diff; tap a line to comment on it ----------
@@ -166,9 +189,16 @@ function parseDiff(text) {
   return out;
 }
 
-// What the agent gets: "In path:line — note" (a removed line says so).
+// A path as the agent reads it: plain when it is plain, else in double quotes with JSON escapes (spaces, quotes,
+// backslashes and anything unusual stay one unambiguous token). Control characters never get this far.
+const BAD_PATH = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+const quotePath = p => /^[\w./@+-]+$/.test(p) ? p : JSON.stringify(p);
+
+// What the agent gets: "In path:line — note" (a removed line says so). null: a path that can't be named safely.
 function commentText(path, l, note) {
-  return l.kind === 'del' ? `In ${path}:${l.o} (removed line) — ${note}` : `In ${path}:${l.n} — ${note}`;
+  if (BAD_PATH.test(path)) return null;
+  const at = `${quotePath(path)}:${l.kind === 'del' ? l.o : l.n}`;
+  return l.kind === 'del' ? `In ${at} (removed line) — ${note}` : `In ${at} — ${note}`;
 }
 
 async function loadDiff(c) {
@@ -217,6 +247,7 @@ function commentForm(c, btn, l) {
       const note = ta.value.trim();
       if (!note) { status.className = 'cstatus err'; status.textContent = 'Write a note first.'; return; }
       const text = commentText(c.file, l, note);
+      if (!text) { status.className = 'cstatus err'; status.textContent = 'This file’s name has control characters: comment on it at the computer.'; return; }
       // The same text after a failure keeps its delivery id: the server never types it twice.
       if (!pend || pend.text !== text) pend = { id: newId(), text };
       send.disabled = true; status.className = 'cstatus'; status.textContent = 'Sending…';
@@ -234,22 +265,30 @@ function commentForm(c, btn, l) {
 }
 
 // ---------- Settings: this phone's "May commit and push" ----------
+// Only the computer turns it on (`kl devices allow-commit <id>`); the phone can turn it off for itself.
 function commitSetting(devices) {
   const me = (devices || []).find(d => d.current);
   if (!me) return null;
+  const head = h('div', { class: 'head' }, 'Changes');
+  const list = h('ul', { class: 'set' });
+  const how = h('div', { class: 'mc-how' });
   const err = h('p', { class: 'err', role: 'alert' });
-  const sw = h('button', { class: 'switch', type: 'button', role: 'switch', 'aria-checked': String(!!me.mayCommit), 'aria-labelledby': 'mc-t', 'aria-describedby': 'mc-d' });
-  sw.addEventListener('click', async () => {
-    const want = sw.getAttribute('aria-checked') !== 'true';
-    sw.disabled = true; err.textContent = '';
-    const r = await api('/api/device/permissions', { method: 'PUT', body: JSON.stringify({ mayCommit: want }) });
-    sw.disabled = false;
-    if (r.ok) sw.setAttribute('aria-checked', String(!!r.body.mayCommit));
-    else err.textContent = r.body.error || `Not changed (${r.status}).`;
-  });
-  return [h('div', { class: 'head' }, 'Changes'),
-    h('ul', { class: 'set' }, h('li', { class: 'push' },
-      h('span', { class: 'main' }, h('span', { class: 't', id: 'mc-t' }, 'May commit and push'),
-        h('span', { class: 'd', id: 'mc-d' }, 'This phone may commit an agent’s changes and push them to the upstream branch. Each asks you to confirm; git hooks still run.')),
-      sw, err))];
+  const draw = on => {
+    const state = h('span', { class: 'st', tabindex: '-1', text: on ? 'On' : 'Off' });
+    const off = on ? h('button', { class: 'btn line', type: 'button', 'aria-describedby': 'mc-t' }, 'Turn off') : null;
+    list.replaceChildren(h('li', { class: 'push mc' },
+      h('span', { class: 'main' }, h('span', { class: 't', id: 'mc-t' }, 'May commit and push', state),
+        h('span', { class: 'd', id: 'mc-d', text: on
+          ? 'This phone may commit an agent’s changes and push them to the upstream branch. Each asks you to confirm; git hooks still run.'
+          : 'This phone can look at changes, not commit or push them. Allowing it is done on your computer.' })),
+      off, err));
+    how.replaceChildren(...(on ? [] : [h('p', { class: 'cap-note', text: 'To allow this phone, on your computer:' }), desk(`kl devices allow-commit ${me.id}`)]));
+    if (off) off.addEventListener('click', async () => {
+      off.disabled = true; err.textContent = '';
+      const r = await api('/api/device/permissions', { method: 'PUT', body: JSON.stringify({ mayCommit: false }) });
+      if (r.ok) { draw(false); list.querySelector('.st').focus(); } else { off.disabled = false; err.textContent = r.body.error || `Not changed (${r.status}).`; }
+    });
+  };
+  draw(!!me.mayCommit);
+  return [head, list, how];
 }

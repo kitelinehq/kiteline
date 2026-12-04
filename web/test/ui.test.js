@@ -1130,7 +1130,7 @@ try {
     { path: 'new.txt', status: 'untracked', staged: false, unstaged: true, added: 1, removed: 0, binary: false },
     { path: 'img.png', status: 'modified', staged: false, unstaged: true, binary: true },
   ];
-  const summary = (o = {}) => ({ repo: true, folder: 'app', branch: 'main', detached: false, initial: false, upstream: 'origin/main', ahead: 0, behind: 0, files: FILES, moreFiles: 0, mayCommit: false, ...o });
+  const summary = (o = {}) => ({ repo: true, folder: 'app', branch: 'main', detached: false, initial: false, upstream: 'origin/main', ahead: 0, behind: 0, files: FILES, moreFiles: 0, incomplete: false, skipped: 0, mayCommit: false, ...(o.mayCommit ? {} : { allowCommand: 'kl devices allow-commit dev-123' }), ...o });
 
   await step('changes tab: a folder not on this computer is said plainly; files with +/- counts; tap → diff with line numbers; comment on a line goes to the agent as "In path:line — note"', async () => {
     const main = dom;
@@ -1162,7 +1162,9 @@ try {
     assert.equal($('.cst').getAttribute('aria-label'), 'modified');
     assert.equal($$('.cpick').length, 0, 'no file choice without the permission');
     assert.equal($('#cmsg'), null, 'no commit box without the permission');
-    assert.match($('main').textContent, /turn on “May commit and push” in Settings/);
+    assert.match($('main').textContent, /To commit and push from this phone, allow it on your computer:/);
+    assert.equal($('.cbody .desk').textContent, '$ kl devices allow-commit dev-123');
+    assert.equal($$('.cwarn').length, 0, 'a complete list has no warning');
 
     $$('.cfile')[0].click();
     await until(() => $$('.diff button.dl').length === 4, 'diff lines');
@@ -1220,6 +1222,27 @@ try {
     assert.equal($('.diff'), null);
     w.history.back();
     await until(() => $$('.cfiles li').length === 3, 'files again');
+
+    // A path with spaces or quotes is one quoted token for the agent; one with control characters is refused.
+    for (const [file, want] of [['my "odd" file.txt', 'In "my \\"odd\\" file.txt":11 — check'], ['esc\u001b[31m.txt', null]]) {
+      await w.openChanges(decodeURIComponent(ABC), true, file);
+      await until(() => $$(".diff button.dl").length === 4, `diff of ${file}: ${$("main").textContent} ${w.location.search}`);
+      $$('.diff button.dl')[2].click();
+      const f = await until(() => $('.ccomment'), 'comment form');
+      f.querySelector('textarea').value = 'check';
+      const before = calls.filter(c => c.p.endsWith('/send')).length;
+      calls.reply.send = () => json({ status: 'delivered', via: 'tmux' });
+      submit(f);
+      if (want) {
+        await until(() => /Delivered/.test(f.querySelector('.cstatus').textContent), 'quoted path delivered');
+        assert.equal(calls.filter(c => c.p.endsWith('/send')).at(-1).body.text, want);
+      } else {
+        assert.match(f.querySelector('.cstatus').textContent, /control characters: comment on it at the computer/);
+        assert.equal(calls.filter(c => c.p.endsWith('/send')).length, before, 'nothing sent');
+      }
+      w.history.back();
+      await until(() => $$('.cfiles li').length === 3, 'files again');
+    }
     w.history.replaceState(null, '', `/?s=${ABC}&changes&file=big.txt`);
     $('#back').click(); // no history state: back to the conversation
     await until(() => view() === 'detail' && $$('.log .msg').length, 'conversation');
@@ -1228,29 +1251,47 @@ try {
     use(main);
   });
 
-  await step('commit and push: Settings switch (this phone only), files to include, confirm step, hook output on failure, then commit and push', async () => {
+  await step('commit and push: allowed on the computer only (the phone can turn it off), new files unticked, confirm step names the files, hook output on failure, focus on the outcome, then commit and push', async () => {
     const main = dom;
     use(await open(`${BASE}/?settings`));
-    const sw = await until(() => $('[role=switch]'), 'switch');
-    assert.equal(sw.getAttribute('aria-checked'), 'false', 'off by default');
-    assert.equal(doc.getElementById(sw.getAttribute('aria-labelledby')).textContent, 'May commit and push');
-    assert.match(doc.getElementById(sw.getAttribute('aria-describedby')).textContent, /confirm; git hooks still run/);
-    sw.click();
-    await until(() => sw.getAttribute('aria-checked') === 'true', 'switched on');
-    const devs = (await (await w.fetch('/api/devices')).json()).devices;
-    assert.equal(devs.find(d => d.current).mayCommit, true, 'stored on the server');
+    const row = await until(() => $('.set li.mc'), 'setting');
+    const me = (await (await w.fetch('/api/devices')).json()).devices.find(d => d.current);
+    assert.equal(row.querySelector('.t').textContent, 'May commit and pushOff', 'off by default');
+    assert.equal($$('[role=switch]').length, 0, 'no switch the phone could turn on');
+    assert.equal(row.querySelector('button'), null);
+    assert.match(row.querySelector('.d').textContent, /Allowing it is done on your computer/);
+    assert.equal($('.mc-how .desk').textContent, `$ kl devices allow-commit ${me.id}`);
+    // The phone can't allow itself.
+    const on = await w.fetch('/api/device/permissions', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mayCommit: true }) });
+    assert.equal(on.status, 403);
+    assert.match((await on.json()).error, new RegExp(`kl devices allow-commit ${me.id}`));
+    execFileSync(KL, ['devices', 'allow-commit', me.id], { env });
     assert.match(execFileSync(KL, ['devices'], { env }).toString(), /may commit and push/);
+    dom.window.close();
+    use(await open(`${BASE}/?settings`));
+    const row2 = await until(() => $('.set li.mc'), 'setting again');
+    assert.equal(row2.querySelector('.t').textContent, 'May commit and pushOn');
+    assert.match(row2.querySelector('.d').textContent, /confirm; git hooks still run/);
+    assert.equal($('.mc-how').textContent, '', 'no command needed while on');
+    row2.querySelector('button').click(); // Turn off, from the phone
+    await until(() => /Off$/.test($('.set li.mc .t').textContent), 'turned off');
+    assert.equal(doc.activeElement, $('.set li.mc .st'), 'focus stays on the setting');
+    assert.equal((await (await w.fetch('/api/devices')).json()).devices.find(d => d.current).mayCommit, false, 'stored on the server');
+    assert.equal($('.mc-how .desk').textContent, `$ kl devices allow-commit ${me.id}`);
     dom.window.close();
 
     const calls = []; calls.reply = {};
     let sum = summary({ mayCommit: true, ahead: 1 });
     use(await open(`${BASE}/?s=${ABC}&changes`, { stub: changesStub(() => sum, calls) }));
     await until(() => $$('.cpick').length === 3, 'checkboxes');
-    assert.ok($$('.cpick').every(c => c.checked), 'all files chosen at first');
+    assert.deepEqual($$('.cpick').map(c => c.checked), [true, false, true], 'changed files chosen at first; a new file only when ticked');
     assert.equal($('.cpick').getAttribute('aria-label'), 'Include src/a.rs in the commit');
     const commitBtn = () => $$('.cform .btn').find(b => /^Commit \d/.test(b.textContent));
+    assert.equal(commitBtn().textContent, 'Commit 2 files');
+    const tick = (i, on) => { const p = $$('.cpick')[i]; p.checked = on; p.dispatchEvent(new w.Event('change')); };
+    tick(1, true);
     assert.equal(commitBtn().textContent, 'Commit 3 files');
-    const pick = $$('.cpick')[2]; pick.checked = false; pick.dispatchEvent(new w.Event('change'));
+    tick(2, false);
     assert.equal(commitBtn().textContent, 'Commit 2 files');
     commitBtn().click();
     assert.equal($('.cstatus .err').textContent, 'Write a commit message first.');
@@ -1258,6 +1299,7 @@ try {
     $('#cmsg').value = 'Fix the total'; $('#cmsg').dispatchEvent(new w.Event('input'));
     commitBtn().click();
     assert.equal($('.cconfirm p').textContent, 'Commit 2 files to main? Hooks run on the computer.');
+    assert.deepEqual(texts('.cconfirm-files li'), ['src/a.rs', 'new.txt'], 'the confirm step names the files');
     assert.equal(doc.activeElement.textContent, 'Commit', 'focus on the confirm button');
     $$('.cconfirm button').find(b => b.textContent === 'Cancel').click();
     assert.equal($('.cconfirm'), null);
@@ -1272,13 +1314,15 @@ try {
     const c1 = calls.find(c => c.p.endsWith('/commit')).body;
     assert.deepEqual(c1, { message: 'Fix the total', paths: ['src/a.rs', 'new.txt'], confirm: true });
     assert.equal($('#cmsg').value, 'Fix the total', 'the message stays after a failure');
-    assert.equal($$('.cpick')[2].checked, false, 'and so does the choice');
+    assert.deepEqual($$('.cpick').map(c => c.checked), [true, true, false], 'and so does the choice');
+    assert.equal(doc.activeElement, $('.cstatus'), 'focus on the outcome');
 
     calls.reply.commit = () => { sum = summary({ mayCommit: true, ahead: 2, files: [FILES[2]] }); return json({ ok: true, commit: 'abc1234', subject: 'Fix the total', output: '' }); };
     commitBtn().click();
     $$('.cconfirm button').find(b => b.textContent === 'Commit').click();
     await until(() => /Committed abc1234/.test($('.cstatus')?.textContent || ''), 'committed');
     assert.equal($('.cstatus').textContent, 'Committed abc1234 “Fix the total”.');
+    assert.equal(doc.activeElement, $('.cstatus'), 'focus on the outcome, not lost with the redrawn list');
     assert.equal($$('.cfiles li').length, 1);
     assert.equal($('#cmsg').value, '');
 
@@ -1288,10 +1332,19 @@ try {
     $$('.cconfirm button').find(b => b.textContent === 'Push').click();
     await until(() => /Pushed to origin\/main/.test($('.cstatus')?.textContent || ''), 'pushed');
     assert.deepEqual(calls.find(c => c.p.endsWith('/push')).body, { confirm: true });
+    assert.equal(doc.activeElement, $('.cstatus'), 'focus on the push outcome');
     assert.equal($$('.cform .btn').find(b => /^Push/.test(b.textContent)), undefined, 'nothing left to push');
+
+    // A long list: the confirm step names the first files and says how many more; an incomplete list says so.
+    const many = Array.from({ length: 20 }, (_, i) => ({ path: `src/f${String(i).padStart(2, '0')}.rs`, status: 'modified', staged: false, unstaged: true, added: 1, removed: 0, binary: false }));
+    sum = summary({ mayCommit: true, files: many, incomplete: true, skipped: 2 });
+    $('.cbar .textbtn').click();
+    await until(() => $$('.cpick').length === 20, 'many files');
+    assert.deepEqual(texts('.cwarn').map(t => t.split(':')[0]), ['This list may be incomplete', '2 changed files have names the phone can’t show safely (unusual characters)']);
+    $('#cmsg').value = 'Many'; $('#cmsg').dispatchEvent(new w.Event('input'));
+    commitBtn().click();
+    assert.deepEqual(texts('.cconfirm-files li'), [...many.slice(0, 7).map(f => f.path), 'and 13 more']);
     w.__stub = null;
-    const off = await w.fetch('/api/device/permissions', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mayCommit: false }) });
-    assert.equal(off.status, 200);
     dom.window.close();
     use(main);
   });
