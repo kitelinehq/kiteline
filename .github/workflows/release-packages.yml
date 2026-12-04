@@ -47,7 +47,8 @@ jobs:
           set -x
           dpkg-deb --info packages/kiteline_*_amd64.deb
           dpkg-deb --contents packages/kiteline_*_amd64.deb | grep -E '/usr/bin/kl$'
-          dpkg-deb --info packages/kiteline_*_amd64.deb | grep -E '^ .* (postinst|prerm)$'
+          dpkg-deb --info packages/kiteline_*_amd64.deb postinst | grep -F 'kl install'
+          dpkg-deb --info packages/kiteline_*_amd64.deb prerm | grep -F 'kl uninstall'
           command -v rpm || { sudo apt-get update -qq && sudo apt-get install -y -qq rpm; }
           rpm -qpil packages/kiteline-*.x86_64.rpm | grep -x /usr/bin/kl
           rpm -qp --scripts packages/kiteline-*.x86_64.rpm | grep -F 'kl install'

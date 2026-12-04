@@ -1,0 +1,7 @@
+# The one Rust toolchain for local builds and every CI/release job, so new lints or codegen never differ
+# between them. rustup >= 1.28 does not install it on its own: workflows run `rustup toolchain install`
+# (no arguments: it reads this file) before any cargo call. Bump it deliberately, with the clippy fixes.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

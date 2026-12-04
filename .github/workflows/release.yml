@@ -84,6 +84,8 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
       - name: Install dist
         # we specify bash to get pipefail; it guards against the `curl` command
         # failing. otherwise `sh` won't catch that `curl` returned non-0
@@ -145,6 +147,8 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
       - name: Install Rust non-interactively if not already installed
         if: ${{ matrix.container }}
         run: |
@@ -205,6 +209,8 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
       - name: Install cached dist
         uses: actions/download-artifact@v8
         with:
@@ -271,6 +277,8 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
       - name: Install cached dist
         uses: actions/download-artifact@v8
         with:

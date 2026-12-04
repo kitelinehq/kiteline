@@ -13,7 +13,8 @@
 #  5. the packages job (and its install tests) also waits for the global build, so it sees sha256.sum;
 #  6. least privilege: `contents: read` + `actions: read` (the install tests can fetch the artifacts of an
 #     earlier run); `contents: write` only on host, announce and the packages call (dry-run draft release);
-#  7. timeout-minutes on every job.
+#  7. timeout-minutes on every job;
+#  8. `rustup toolchain install` (rust-toolchain.toml) before dist/cargo in plan, builds and host.
 # `allow-dirty = ["ci"]` in dist-workspace.toml keeps `dist plan`/`dist host` from rejecting the patched
 # file, but also makes `dist generate` refuse, so it is commented out for the generate run.
 # Usage: packaging/dist-generate.sh [--check]   (--check: fail if the committed release.yml is stale)
@@ -46,6 +47,10 @@ perl -pi -e 's#^(    if: .*pr_run_mode == \x27upload\x27)\) \}\}$#$1 || github.e
 perl -0pi -e 's#(  custom-release-packages:\n(?:    .*\n|      .*\n)*?    needs:\n      - plan\n      - build-local-artifacts\n)#$1      - build-global-artifacts\n#' "$WF"
 # 7. Time limits: a stuck job fails instead of holding the release for GitHub's 6 hours.
 perl -0pi -e 's#(\n  plan:\n    runs-on: .*\n)#$1    timeout-minutes: 15\n#; s#(\n    runs-on: \$\{\{ matrix\.runner \}\}\n)#$1    timeout-minutes: 60\n#; s#(\n  build-global-artifacts:\n(?:    .*\n|      .*\n)*?    runs-on: .*\n)#$1    timeout-minutes: 20\n#; s#(\n  host:\n(?:    .*\n|      .*\n)*?    runs-on: .*\n)#$1    timeout-minutes: 20\n#; s#(\n  announce:\n(?:    .*\n|      .*\n)*?    runs-on: .*\n)#$1    timeout-minutes: 10\n#' "$WF"
+# 8. The pinned Rust toolchain (rust-toolchain.toml) right after checkout in every job that runs dist or
+#    cargo: rustup >= 1.28 does not install it by itself.
+perl -0pi -e 's#(\n  (plan|build-local-artifacts|build-global-artifacts|host):\n(?:    .*\n|      .*\n|        .*\n|          .*\n|\s*\#.*\n)*?      - uses: actions/checkout\@v6\n        with:\n          persist-credentials: false\n          submodules: recursive\n)#$1      - name: Install the pinned Rust toolchain (rust-toolchain.toml)\n        run: rustup toolchain install\n#g' "$WF"
+[ "$(grep -c '^        run: rustup toolchain install$' "$WF")" = 4 ] || die "toolchain patch failed in $WF"
 if grep -q 'uses: \$/' "$WF"; then die "unpatched custom job reference left in $WF"; fi
 if grep -q 'secrets: inherit' "$WF"; then die "secrets: inherit left in $WF"; fi
 grep -q -- '--draft artifacts/\*$' "$WF" && grep -q 'gh release edit .* --draft=false$' "$WF" || die "draft release patch failed in $WF"

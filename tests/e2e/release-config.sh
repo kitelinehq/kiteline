@@ -164,12 +164,30 @@ if command -v ruby >/dev/null 2>&1; then
     exit(ok ? 0 : 1)' \
     && ok "package-tests.yml: assets, deb + rpm (x86_64, arm64, fedora:45), Homebrew (macos-15-intel, macos-15: optional only by hand); no expressions in run scripts; no workflow concurrency; uploads never named artifacts-*" \
     || bad "package-tests.yml layout"
+  # One Rust toolchain everywhere: rust-toolchain.toml, installed before the first cargo/dist call of every job.
+  ruby -ryaml -e '
+    bad = []
+    %w[ci.yml release.yml release-packages.yml package-tests.yml].each do |f|
+      (YAML.load_file(".github/workflows/#{f}")["jobs"] || {}).each do |name, j|
+        runs = (j["steps"] || []).map { |x| x["run"].to_s }.join("\n")
+        use = runs =~ /(^|[\s;&|(])(cargo|dist) [a-z]|rustup target/
+        next unless use
+        inst = runs.index("rustup toolchain install")
+        bad << "#{f}:#{name}" unless inst && inst < use
+      end
+    end
+    puts bad.join(" ") unless bad.empty?
+    exit(bad.empty? ? 0 : 1)' >"$W/tc.txt" 2>&1 \
+    && grep -qx 'channel = "1.100.1"' rust-toolchain.toml && grep -qx 'components = \["clippy", "rustfmt"\]' rust-toolchain.toml \
+    && grep -qx 'profile = "minimal"' rust-toolchain.toml \
+    && ok "rust-toolchain.toml pins 1.100.1 (clippy, rustfmt, minimal); every workflow job runs rustup toolchain install before cargo/dist" \
+    || bad "toolchain pin: $(cat "$W/tc.txt")"
   # Hand-written workflows: every action pinned to a full commit SHA.
   n=$(grep -hE '^\s*(- )?uses: ' .github/workflows/ci.yml .github/workflows/release-packages.yml .github/workflows/package-tests.yml \
     | grep -vE 'uses: \./' | grep -vcE 'uses: [^@ ]+@[0-9a-f]{40}( |$)')
   [ "$n" = 0 ] && ok "ci.yml, release-packages.yml, package-tests.yml: every action pinned to a commit SHA" || bad "$n unpinned actions"
   ruby -ryaml -e '
-    d = YAML.load_file(".github/workflows/ci.yml"); st = d["jobs"]["release-config"]["steps"].find { |s| s["name"].to_s.include?("dist") }
+    d = YAML.load_file(".github/workflows/ci.yml"); st = d["jobs"]["release-config"]["steps"].find { |s| s["name"].to_s.start_with?("Install dist") }
     ok = d["concurrency"]["cancel-in-progress"] == "${{ github.event_name != \x27workflow_dispatch\x27 }}" &&
       st["env"]["DIST_SHA256"] =~ /\A\h{64}\z/ && st["run"].include?("sha256sum -c") && !st["run"].include?("installer.sh")
     exit(ok ? 0 : 1)' \
