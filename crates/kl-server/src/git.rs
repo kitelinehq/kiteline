@@ -34,6 +34,8 @@ const MAX_MESSAGE: usize = 10_000;
 /// How long a finished command's output may still be read: a background process it left (a hook's) can hold the
 /// pipes open forever.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
+/// After the deadline, how long git gets to stop cleanly on SIGTERM (it removes its lock files) before SIGKILL.
+const TERM_GRACE: Duration = Duration::from_secs(2);
 /// git reads running at once in one repository (summaries and diffs from several phones or tabs).
 const MAX_READERS: usize = 2;
 
@@ -203,7 +205,7 @@ fn ended(pid: i32) -> bool {
 }
 
 /// Run a prepared command in its own process group with capped output and a deadline. It never hangs: on the
-/// deadline the whole group is killed; when the command ends, whatever it left running in its group (a hook's
+/// deadline the whole group gets SIGTERM, then SIGKILL after [`TERM_GRACE`]; when the command ends, whatever it left running in its group (a hook's
 /// background job) is killed too; and output pipes still held open after that (by something that left the group)
 /// are given [`DRAIN_GRACE`], then abandoned.
 pub fn run(mut cmd: Command, cap: usize, timeout: Duration) -> std::io::Result<Out> {
@@ -221,6 +223,12 @@ pub fn run(mut cmd: Command, cap: usize, timeout: Duration) -> std::io::Result<O
     while !ended(pid) {
         if t0.elapsed() > timeout {
             timed_out = true;
+            // Ask first: git removes its index.lock on SIGTERM. Whatever is still there after the grace is killed.
+            unsafe { libc::kill(-pid, libc::SIGTERM) };
+            let asked = Instant::now();
+            while !ended(pid) && asked.elapsed() < TERM_GRACE {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -300,6 +308,8 @@ pub struct Repo {
     /// Bytes kept from one read ([`READ_CAP`]; smaller in tests).
     read_cap: usize,
     write_timeout: Duration,
+    /// Set GIT_NO_LAZY_FETCH for reads (off only in a test that checks the other guards hold without it).
+    no_lazy_fetch_env: bool,
 }
 
 /// Read-only overrides: nothing configured in the repository may run code while we only look.
@@ -312,9 +322,12 @@ const READ_CONFIG: &[&str] = &[
     "color.ui=false",
     "status.showUntrackedFiles=all",
     "status.relativePaths=false",
-    // No network: a partial clone must not fetch missing objects (with GIT_NO_LAZY_FETCH, for git before 2.44),
-    // and nothing may run an ssh command or a credential helper from the repository's config.
+    // No network: a partial clone must not fetch missing objects (GIT_NO_LAZY_FETCH, and for git before 2.44 an
+    // empty GIT_ALLOW_PROTOCOL plus these: a repository's `protocol.<name>.allow=always` would beat
+    // `protocol.allow=never` alone), and nothing may run an ssh command or a credential helper from its config.
     "protocol.allow=never",
+    "protocol.ext.allow=never",
+    "protocol.file.allow=never",
     "core.sshCommand=false",
     "credential.helper=",
 ];
@@ -327,7 +340,7 @@ impl Repo {
             return Err(refuse(404, "no_folder", "This session's folder isn't on this computer any more."));
         }
         let git = find_git(&env).ok_or_else(|| refuse(409, "no_git", "git isn't installed on the computer."))?;
-        let probe = Repo { root: dir.to_path_buf(), git, env, read_cap: READ_CAP, write_timeout: WRITE_TIMEOUT };
+        let probe = Repo { root: dir.to_path_buf(), git, env, read_cap: READ_CAP, write_timeout: WRITE_TIMEOUT, no_lazy_fetch_env: true };
         let out = probe.read(&["rev-parse", "--show-toplevel"])?;
         let top = out.text().trim_end_matches('\n').to_string();
         if !out.ok() || top.is_empty() {
@@ -350,7 +363,12 @@ impl Repo {
         cmd.env("GIT_LITERAL_PATHSPECS", "1");
         if !write {
             // Messages git prints ("Binary files … differ") are parsed: no translations.
-            cmd.env("LC_ALL", "C").env("GIT_OPTIONAL_LOCKS", "0").env("GIT_NO_LAZY_FETCH", "1");
+            cmd.env("LC_ALL", "C").env("GIT_OPTIONAL_LOCKS", "0");
+            // An empty allow-list: no transport at all, whatever the repository's config allows.
+            cmd.env("GIT_ALLOW_PROTOCOL", "");
+            if self.no_lazy_fetch_env {
+                cmd.env("GIT_NO_LAZY_FETCH", "1");
+            }
         }
         cmd
     }
@@ -577,11 +595,19 @@ impl Repo {
         // New files must be known to git first; `commit --only` takes every other chosen path (modified,
         // deleted, already staged or a staged `git rm`) straight from the working tree.
         let new: Vec<&str> = seen.iter().copied().filter(|p| changed[*p].status == "untracked").collect();
+        let before = self.head();
         let result = self.stage_and_commit(&new, &seen, message);
-        // A commit that did not go through leaves nothing staged that wasn't before: the new files go back to
-        // being untracked.
         let out = match result {
             Ok(out) => out,
+            // Stopped after the commit itself was made (a slow post-commit hook): say so, and leave it as it is.
+            Err(mut f) if self.head() != before => {
+                let head = self.read(&["rev-parse", "--short", "HEAD"]).map(|o| o.text().trim().to_string()).unwrap_or_default();
+                f.code = "hook_stopped";
+                f.message = format!("The commit was made ({head}), but a hook was stopped: {}", f.message);
+                return Err(f);
+            }
+            // A commit that did not go through leaves nothing staged that wasn't before: the new files go back to
+            // being untracked.
             Err(mut f) => {
                 if let Err(note) = self.unstage(&new) {
                     f.message = format!("{} {note}", f.message);
@@ -592,6 +618,12 @@ impl Repo {
         let head = self.read(&["rev-parse", "--short", "HEAD"])?.text().trim().to_string();
         let subject = self.read(&["log", "-1", "--format=%s"])?.text().trim().to_string();
         Ok(serde_json::json!({ "ok": true, "commit": head, "subject": subject, "output": tail(&out.combined(), MAX_OUTPUT) }))
+    }
+
+    /// HEAD's commit id; None before the first commit.
+    fn head(&self) -> Option<String> {
+        let o = self.read(&["rev-parse", "--verify", "-q", "HEAD^{commit}"]).ok()?;
+        o.ok().then(|| o.text().trim().to_string())
     }
 
     fn stage_and_commit(&self, new: &[&str], paths: &HashSet<&str>, message: String) -> Result<Out, Fail> {
@@ -1419,21 +1451,79 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_stopped_commit_reports_the_lock_it_left_and_unstages_new_files() {
+    fn a_stopped_commit_cleans_up_and_unstages_new_files() {
         let t = TestRepo::seeded();
         t.hook("pre-commit", "#!/bin/sh\necho 'slow check' >&2\nsleep 30\n");
         t.write("a.txt", "x\n");
         t.write("new.txt", "n\n");
+        let before = t.git(&["rev-parse", "HEAD"]);
         let mut r = t.repo();
-        r.write_timeout = Duration::from_secs(4);
+        r.write_timeout = Duration::from_secs(3);
         let e = r.commit(&["a.txt".into(), "new.txt".into()], "slow").unwrap_err();
         assert_eq!(e.code, "timeout", "{e:?}");
+        assert!(e.message.starts_with("git took too long and was stopped."), "{}", e.message);
         assert!(e.output.contains("slow check"), "{e:?}");
+        assert!(!t.root().join(".git/index.lock").exists(), "stopped with SIGTERM: git removed its lock");
+        assert!(!e.message.contains("index.lock") && !e.message.contains("still staged"), "{}", e.message);
+        assert_eq!(t.git(&["rev-parse", "HEAD"]), before);
+        let f = by_path(&t.repo().summary().unwrap());
+        assert_eq!((f["new.txt"].status, f["new.txt"].staged, f["a.txt"].staged), ("untracked", false, false), "{f:?}");
+    }
+
+    #[test]
+    fn a_lock_left_behind_is_reported_never_deleted() {
+        let t = TestRepo::seeded();
         let lock = t.root().join(".git/index.lock");
-        assert!(lock.exists(), "git was killed holding the index lock");
-        assert!(e.message.contains(".git/index.lock") && e.message.contains("delete that file"), "{}", e.message);
-        assert!(e.message.contains("still staged"), "unstaging could not run either: {}", e.message);
-        assert!(lock.exists(), "never deleted for the person");
+        let r = t.repo();
+        assert_eq!(r.stale_lock(), None);
+        fs::write(&lock, "").unwrap();
+        let note = r.stale_lock().unwrap();
+        assert!(note.contains(".git/index.lock") && note.contains("delete that file"), "{note}");
+        assert!(lock.exists());
+    }
+
+    #[test]
+    fn a_commit_made_before_a_hook_was_stopped_says_so() {
+        let t = TestRepo::seeded();
+        t.hook("post-commit", "#!/bin/sh\necho 'post-commit: slow' >&2\nsleep 30\n");
+        t.write("new.txt", "n\n");
+        let before = t.git(&["rev-parse", "HEAD"]);
+        let mut r = t.repo();
+        r.write_timeout = Duration::from_secs(3);
+        let e = r.commit(&["new.txt".into()], "made").unwrap_err();
+        assert_eq!(e.code, "hook_stopped", "{e:?}");
+        assert!(e.message.starts_with("The commit was made (") && e.message.contains("but a hook was stopped"), "{}", e.message);
+        assert_ne!(t.git(&["rev-parse", "HEAD"]), before);
+        assert_eq!(t.git(&["show", "--name-only", "--format=", "HEAD"]), "new.txt\n", "the commit stands, nothing unstaged");
+        assert!(t.git(&["status", "--porcelain"]).is_empty());
+    }
+
+    /// git before 2.44 ignores GIT_NO_LAZY_FETCH, and a repository's `protocol.ext.allow=always` beats
+    /// `-c protocol.allow=never`: the transport allow-list must still stop the fetch.
+    #[test]
+    fn reads_never_fetch_even_when_the_repo_allows_a_transport() {
+        let t = TestRepo::seeded();
+        t.git(&["config", "uploadpack.allowFilter", "true"]);
+        let clone = t.dir.path().join("clone");
+        let url = format!("file://{}", t.root().display());
+        t.git_in(t.dir.path(), &["clone", "-q", "--no-checkout", "--filter=blob:none", &url, clone.to_str().unwrap()]);
+        t.git_in(&clone, &["reset", "-q"]);
+        let marker = t.dir.path().join("ran");
+        let helper = t.dir.path().join("fetcher.sh");
+        fs::write(&helper, format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        t.git_in(&clone, &["remote", "set-url", "origin", &format!("ext::{}", helper.display())]);
+        t.git_in(&clone, &["config", "protocol.ext.allow", "always"]);
+        t.git_in(&clone, &["config", "protocol.file.allow", "always"]);
+        t.git_in(&clone, &["config", "protocol.allow", "always"]);
+        fs::write(clone.join("a.txt"), "changed\n").unwrap();
+        let mut r = Repo::open(&clone.display().to_string(), t.env.clone()).unwrap();
+        r.no_lazy_fetch_env = false;
+        let s = r.summary().unwrap();
+        assert!(s.incomplete);
+        assert!(r.file_diff("a.txt").is_err());
+        assert!(!marker.exists(), "a read ran the repository's transport");
     }
 
     #[test]
