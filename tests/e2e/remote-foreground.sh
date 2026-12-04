@@ -21,7 +21,13 @@ post(){ api -H 'Content-Type: application/json' -d "$2" "$B$1"; }
 cleanup(){ $T kill-server 2>/dev/null; kill $KLPID 2>/dev/null; pkill -f "^$W/bin/ssh 60" 2>/dev/null; }
 trap cleanup EXIT
 
+# A stand-in `ssh` that only waits: a copy of `sleep`, or, where `sleep` is a multi-call binary that picks its
+# tool by name (as on some Linux images), a tiny compiled one.
 cp "$(command -v sleep)" "$W/bin/ssh"
+if ! "$W/bin/ssh" 0.01 2>/dev/null; then
+  printf '#include <stdlib.h>\n#include <unistd.h>\nint main(int c, char **v) { sleep(c > 1 ? atoi(v[1]) : 1); return 0; }\n' > "$W/ssh.c"
+  cc -o "$W/bin/ssh" "$W/ssh.c" || { bad "cannot make a stand-in ssh (no working sleep copy, no cc)"; exit 1; }
+fi
 echo 'correct horse' | "$KL" setup --password-stdin >/dev/null
 printf 'codex_server = false\nscan_interval_secs = 1\n' > "$W/data/config.toml"
 "$KL" serve --port $PORT >"$W/serve.log" 2>&1 & KLPID=$!
