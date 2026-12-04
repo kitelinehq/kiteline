@@ -30,3 +30,9 @@ global-artifacts-jobs = ["./release-packages"]
 # packaging/dist-generate.sh runs `dist generate` and rewrites that to `./.github/...`; "ci" here stops
 # `dist plan`/`dist host` from failing on the patched file. Always regenerate through that script.
 allow-dirty = ["ci"]
+
+# Build the Apple silicon archive on the Intel macOS runner (cross-compiled; the linker signs it ad hoc), so a
+# tag run never waits for a macos-15 arm64 runner, which GitHub does not always assign (PM decision D31).
+# package-tests.yml checks it (lipo -archs, codesign -v) on Intel and installs it with Homebrew on macos-15.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15-intel"

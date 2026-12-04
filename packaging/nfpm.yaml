@@ -35,3 +35,8 @@ contents:
     dst: /usr/share/doc/kiteline/LICENSE
   - src: ./stage/NOTICE
     dst: /usr/share/doc/kiteline/NOTICE
+# Upgrade / removal notes about the background service (packaging/postinstall.sh, preremove.sh; copied
+# next to this file by build-packages.sh).
+scripts:
+  postinstall: ./postinstall.sh
+  preremove: ./preremove.sh

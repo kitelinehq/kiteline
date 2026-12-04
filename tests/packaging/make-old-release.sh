@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Make "the previous release" from real release archives, to test upgrades: a copy of every
-# kiteline-<target>.tar.gz in SRC_DIR whose kl and kiteline report an older version (the version string is
-# replaced in place by an older one of the same length; on macOS the Mach-O binaries are re-signed ad hoc,
+# kiteline-<target>.tar.gz in SRC_DIR whose kl and kiteline report an older version (only the version record
+# `KITELINE_VERSION=<v>;` of kl_core is replaced, by an older version of the same length; at least one must be
+# found; on macOS the Mach-O binaries are re-signed ad hoc,
 # which Apple silicon requires). Writes the archives and a sha256.sum to OUT_DIR, prints the old version.
 # Usage: tests/packaging/make-old-release.sh SRC_DIR OUT_DIR VERSION
 set -euo pipefail
@@ -23,11 +24,17 @@ for a in "$src"/kiteline-*.tar.gz; do
   d="$work/x/kiteline-$t"; [ -d "$d" ] || { echo "$name has no kiteline-$t/ folder" >&2; exit 1; }
   for b in kl kiteline; do
     python3 -I -c '
-import sys
+import os, sys
 path, cur, old = sys.argv[1:]
+rec = lambda v: f"KITELINE_VERSION={v};".encode()   # kl_core::VERSION_RECORD; VERSION is a slice of it
 b = open(path, "rb").read()
-assert b.count(cur.encode()) > 0, f"{path}: version {cur} not found"
-open(path, "wb").write(b.replace(cur.encode(), old.encode()))' "$d/$b" "$version" "$old"
+n = b.count(rec(cur))
+assert n > 0, f"{path}: no version record {rec(cur)}"
+b = b.replace(rec(cur), rec(old))
+assert b.count(rec(old)) == n and b.count(rec(cur)) == 0, path
+open(path, "wb").write(b)
+name = os.path.join(os.path.basename(os.path.dirname(path)), os.path.basename(path))
+print(f"{name}: {n} version record(s) {cur} -> {old}", file=sys.stderr)' "$d/$b" "$version" "$old"
     if [ "$(uname -s)" = Darwin ] && [[ "$t" == *-apple-darwin ]]; then codesign -f -s - "$d/$b" 2>/dev/null; fi
   done
   tar -czf "$out/$name" -C "$work/x" "kiteline-$t"

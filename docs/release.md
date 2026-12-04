@@ -37,40 +37,51 @@ secrets.
 
 ## What is tested, and where
 
+No `v*` tag has been pushed yet: everything below was run as dry runs. The first tag is also the first run
+of `host` (create and publish the GitHub Release) and `announce`; watch it (see "Release day").
+
 Every Release run (a tag push, or a dry run) installs the real assets it just built before anything is
 published: `release.yml` only runs its `host` job (create and publish the GitHub Release) when the
 `custom-release-packages` job passed, and that job includes `.github/workflows/package-tests.yml`:
 
 | Job | Runner | What it proves |
 |-----|--------|----------------|
-| `build-local-artifacts` (4) / `build-global-artifacts` | dist's native runners (`macos-15`, `macos-15-intel`, `ubuntu-22.04`, `ubuntu-22.04-arm`) | cargo-dist builds the 4 archives, their `.sha256` and `sha256.sum` |
-| `packages` | ubuntu-22.04 | `install.sh`, `kiteline.rb`, `.deb` + `.rpm` for amd64 and arm64 built with the pinned nfpm (`packaging/install-nfpm.sh`) |
+| `build-local-artifacts` (4) / `build-global-artifacts` | `macos-15-intel` (both macOS archives: the Apple silicon one is cross-built there, `[dist.github-custom-runners]` in `dist-workspace.toml`, so no build waits for an arm64 Mac), `ubuntu-22.04`, `ubuntu-22.04-arm` | cargo-dist builds the 4 archives, their `.sha256` and `sha256.sum` |
+| `packages` | ubuntu-22.04 | `install.sh`, `kiteline.rb`, `.deb` + `.rpm` for amd64 and arm64 built with the pinned nfpm (`packaging/install-nfpm.sh`), with the package scripts (`packaging/postinstall.sh`, `preremove.sh`) |
 | `tests / assets` | ubuntu-latest | `tests/packaging/assets.sh`: exactly the 4 archives; `sha256.sum` and every `*.sha256` verify; each archive holds `kiteline-<target>/{kl,kiteline,LICENSE,NOTICE,README.md}`; binary type per target (Linux ones static); Linux x86_64 `kl`/`kiteline --version`; `kiteline.rb` is exactly `gen-formula.sh` on these archives with `releases/download/v<version>` URLs; `install.sh` defaults to this repo and installs from these assets (`KITELINE_INSTALL_BASE=file://...`, checksum checked). |
-| `tests / old-packages` | ubuntu-latest | the older .deb/.rpm for the upgrade tests: the same archives with the version string replaced by an older one of the same length (`tests/packaging/make-old-release.sh`), packaged by `build-packages.sh` with the pinned nfpm |
-| `tests / deb` (2) | ubuntu-latest (amd64), ubuntu-24.04-arm (arm64) | `tests/packaging/linux-pkg.sh deb`: metadata (name, arch, the 4 files, owns `/usr/share/doc/kiteline`, Recommends tmux); `apt-get install ./kiteline_*.deb`; `/usr/bin/kl` and `kiteline --version`, mode 755; `kl doctor` fails before `kl setup`, passes after; `apt-get remove` removes every packaged file and the doc folder; `dpkg -i` the older package, then `apt-get install` the new one over it (one package, new version, `kl doctor` still passes); `apt-get purge`: no file, no `/usr/share/doc/kiteline`, nothing registered |
-| `tests / rpm` (2) | `fedora:latest` container on ubuntu-latest (x86_64) and ubuntu-24.04-arm (aarch64) | the same with `dnf install ./kiteline-*.rpm` / `dnf remove`, `dnf install` old + `dnf upgrade` new, `rpm -e`. The packages are not signed, and the rpm in current Fedora (45 when tested) refuses a plain `rpm -i`/`rpm -U` of them ("does not verify: no signature"); install with `dnf install ./kiteline-*.rpm`, which accepts a local file |
-| `tests / homebrew` (2) | macos-15 (Apple silicon, `/opt/homebrew`), macos-15-intel (`/usr/local`) | `tests/packaging/brew.sh`: the formula from `gen-formula.sh` with `file://` URLs to the built archives (the release's `kiteline.rb` must be the same formula with the release URLs), in a throwaway `brew tap-new` tap: `brew install`, `kl`/`kiteline --version`, caveats, valid code signature, `brew test`, `kl doctor` before/after `kl setup`; `brew uninstall` leaves no keg, opt, link or bin entry; install the older formula, `brew outdated`, `brew upgrade` (old keg cleaned up); uninstall, untap, nothing named kiteline left under the prefix or in the Homebrew cache; the release `install.sh` installs the same archive |
-| `draft-release` | ubuntu-latest | dry run with `draft_release` only: every asset uploaded to a DRAFT release `<tag>-draft.<run id>`, downloaded back, compared byte for byte and against `sha256.sum`; checks that no tag was created |
+| `tests / old-packages` | ubuntu-latest | the older .deb/.rpm for the upgrade tests: the same archives with kl's version record (`KITELINE_VERSION=<version>;`, `kl_core::VERSION_RECORD`) replaced by an older version of the same length, every record counted (`tests/packaging/make-old-release.sh`), packaged by `build-packages.sh` with the pinned nfpm |
+| `tests / deb` (2) | ubuntu-latest (amd64), ubuntu-24.04-arm (arm64) | `tests/packaging/linux-pkg.sh deb`: metadata (name, arch, the 4 files, owns `/usr/share/doc/kiteline`, Recommends tmux); `apt-get install ./kiteline_*.deb`; `/usr/bin/kl` and `kiteline --version`, mode 755; `kl doctor` fails before `kl setup`, passes after; `apt-get remove` removes every packaged file and the doc folder and prints the `kl uninstall` note; `dpkg -i` the older package, then `apt-get install` the new one over it (one package, new version, the "run `kl install` again" note, `kl doctor` still passes); `apt-get purge`: no file, no `/usr/share/doc/kiteline`, nothing registered |
+| `tests / rpm` (2) | `fedora:45` container on ubuntu-latest (x86_64) and ubuntu-24.04-arm (aarch64) | the same with `dnf install ./kiteline-*.rpm` / `dnf remove`, `dnf install` old + `dnf upgrade` new, `rpm -e`. The packages are not signed, and the rpm in current Fedora (45 when tested) refuses a plain `rpm -i`/`rpm -U` of them ("does not verify: no signature"); install with `dnf install ./kiteline-*.rpm`, which accepts a local file |
+| `tests / homebrew` (2) | macos-15-intel (`/usr/local`), macos-15 (Apple silicon, `/opt/homebrew`) | `tests/packaging/macos-archives.sh`: `lipo -archs` of both macOS archives (arm64 / x86_64), `codesign -v` of the cross-built Apple silicon binaries (ad hoc signature), and `--version` of the binaries of the runner's own CPU (so macos-15 runs the cross-built one). Then `tests/packaging/brew.sh`: the formula from `gen-formula.sh` with `file://` URLs to the built archives (the release's `kiteline.rb` must be the same formula with the release URLs), in a throwaway `brew tap-new` tap: `brew install`, `kl`/`kiteline --version`, caveats, valid code signature, `brew test`, `kl doctor` before/after `kl setup`; `brew uninstall` leaves no keg, opt, link or bin entry; install the older formula, `brew outdated`, `brew upgrade` (old keg cleaned up); uninstall, untap, nothing named kiteline left under the prefix or in the Homebrew cache; the release `install.sh` installs the same archive |
+| `draft-release` | ubuntu-latest | dry run with `draft_release` only: every asset uploaded to a DRAFT pre-release `<tag>-draft.<run id>`, downloaded back, compared byte for byte and against `sha256.sum`; checks that no tag was created; the draft is always deleted again at the end of the job |
+
+Every job has a `timeout-minutes`. On a tag run every test blocks the release; only a run by hand can relax
+the Homebrew jobs (inputs below).
 
 Not covered by these jobs: the published Release itself (`host`: `gh release create`, then publish) and the
 `releases/latest` redirect (`tests/e2e/install.sh` covers that logic against a local fake), downloading the
 formula's real `releases/download` URLs (the formula is checked to be identical apart from the URL), a real tap
-repository, and Linux distributions other than Ubuntu and Fedora.
+repository, and Linux distributions other than Ubuntu and Fedora. The packages cannot restart the background
+service: it is a per-user systemd unit running its own copy of `kl` (`kl install`), and the package scripts run
+as root, so after an upgrade the user runs `kl install` again (the deb/rpm upgrade prints this, the Homebrew
+caveats say it, and `kl doctor` warns when the running service's version differs from `kl --version`); on
+removal they print that `kl uninstall` removes the service.
 
 ### Dry run (no tag, nothing published)
 
-Actions > ci > Run workflow on any branch, with **release_dry_run** (about 15 minutes, macOS included). It runs
+Actions > ci > Run workflow on any branch, with **release_dry_run** (observed once: about 15 minutes). It runs
 `release.yml` as a reusable workflow: plan, the 4 builds, `sha256.sum`, the packages and all the install tests
 above; `host` and `announce` are skipped because only a tag push publishes. Tick **draft_release** as well to
-also check the upload: it leaves a DRAFT release named `<tag>-draft.<run id>` (drafts create no tag and are not
-public). Delete it afterwards: `gh release delete <name> --yes` (never publish it).
+also check the upload to a DRAFT pre-release named `<tag>-draft.<run id>` (drafts create no tag and are not
+public); the job deletes it at the end, even when a check failed. If one is ever left over (cancelled run):
+`gh release list`, then `gh release delete <name> --yes` (never publish it).
 Once `release.yml` is on the default branch, Actions > Release > Run workflow does the same.
 
-Apple silicon jobs (the `aarch64-apple-darwin` build and `tests / homebrew (macos-15)`) need a `macos-15`
-arm64 runner. When GitHub assigns none, they wait and are cancelled with "The job was not acquired by Runner"
-after about 15 minutes, and nothing is published. For a dry run, that archive can be cross-built on the Intel
-runner by adding `[dist.github-custom-runners]` with `aarch64-apple-darwin = "macos-15-intel"` to
-`dist-workspace.toml` (release.yml does not change); the Apple silicon Homebrew job still needs the arm64 runner.
+Only `tests / homebrew (macos-15)` needs a `macos-15` arm64 runner (all builds run on Intel and Linux). When
+GitHub assigns none, it waits and is cancelled with "The job was not acquired by Runner" (observed: after about
+15 minutes), and the run fails, so nothing is published. On a run by hand, **arm64_optional** lets that one job
+fail without failing the run, and **skip_macos** skips both Homebrew jobs; a tag run has no inputs, so there
+every test blocks.
 
 To re-run only the install tests on an earlier run's artifacts (no rebuild): Actions > ci > Run workflow with
 **package_tests_run_id** = that run's ID (artifacts are kept 90 days).
@@ -84,14 +95,28 @@ The scripts change the machine (root packages, Homebrew), so they run in CI only
   also patches in the dry run, the draft-then-publish release and dist 0.34's custom job reference).
   `packaging/dist-generate.sh --check` fails if it is stale.
 - `tests/e2e/release-config.sh` checks `dist plan` against the installer (archive names, contents,
-  `sha256.sum`), the workflows (dry run never publishes, tests run before `host`, draft only on request, test
-  uploads never named `artifacts-*` so they are never attached to a release), the packaging scripts with a fake
-  nfpm, and `make-old-release.sh` on fake archives. `tests/e2e/install.sh` and `tests/e2e/upgrade.sh` test the
+  `sha256.sum`), the workflows (dry run never publishes, tests run before `host`, permissions, timeouts, pinned
+  actions, draft only on request and always deleted, test uploads never named `artifacts-*` so they are never
+  attached to a release), the packaging scripts with a fake nfpm, the package scripts' upgrade/removal notes,
+  and `make-old-release.sh` on fake archives. `tests/e2e/install.sh` and `tests/e2e/upgrade.sh` test the
   installer against fake releases on 127.0.0.1.
+- Actions in the hand-written workflows are pinned to commit SHAs (comment: the version); `release.yml` is
+  dist's, regenerated by the script. `ci.yml` installs dist from its release tarball with a sha256 check.
 - CI (`ci.yml`, on dispatch, `v*` tags and nightly; macOS on `macos-15` and `macos-15-intel`) also builds the static Linux binary like dist does and runs the installer,
   upgrade and real `systemd --user` tests with it. Under `CI=true`, `tests/linux/systemd.sh` fails (instead of
   skipping) when there is no user manager or a unit already exists, and the job fails if the user D-Bus never
   appears.
+
+## Release day
+
+1. That morning, check that GitHub assigns macOS runners: run a dry run (above) on the release commit, or look
+   at the latest nightly `ci` run, and confirm `tests / homebrew (macos-15)` and `(macos-15-intel)` started
+   within minutes. If arm64 Macs are not being assigned, wait or move the release; do not tag into it.
+2. Push the tag (below). If the tag's Release run stalls or fails for an infrastructure reason (runner not
+   acquired, network), open the run and use **Re-run failed jobs**: it reuses the same tag and the artifacts
+   already built. Never delete, move or re-push a version tag; if the code itself is wrong, fix it and tag the
+   next version (`-rc.2`, or the next patch).
+3. Nothing is published until every build and install test passed; a stalled run publishes nothing.
 
 ## Cut a release
 
@@ -100,7 +125,7 @@ The scripts change the machine (root packages, Homebrew), so they run in CI only
 2. Tag a release candidate first and push the tag: `git tag vX.Y.Z-rc.1 && git push origin vX.Y.Z-rc.1`.
    A `-rc` tag makes a pre-release, so `latest` (and the public install line) does not move.
    Before tagging, a dry run (above) on the release commit catches most problems without a tag.
-3. Check the candidate (about 10 minutes):
+3. Check the candidate:
    - all jobs in the Release run are green and the assets above are attached;
    - on a Mac and on Linux: `curl -fsSL https://github.com/OWNER/REPO/releases/download/vX.Y.Z-rc.1/install.sh | KITELINE_VERSION=vX.Y.Z-rc.1 sh`,
      then `kl --version`, `kl setup`, `kl install`, `kl status`, `kl doctor`;

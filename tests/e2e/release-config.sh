@@ -99,7 +99,8 @@ if command -v ruby >/dev/null 2>&1; then
       rd["uses"] == "./.github/workflows/release.yml" && rd["if"] == "github.event_name == \x27workflow_dispatch\x27 && inputs.release_dry_run" &&
       rd["permissions"] == { "contents" => "write", "actions" => "read" } && !rd.key?("secrets") &&
       pt["uses"] == "./.github/workflows/package-tests.yml" && pt["if"].start_with?("github.event_name == \x27workflow_dispatch\x27 &&") &&
-      pt["with"]["run_id"] == "${{ inputs.package_tests_run_id }}"
+      pt["with"]["run_id"] == "${{ inputs.package_tests_run_id }}" && pt["with"]["arm64_optional"] == "${{ inputs.arm64_optional }}" &&
+      i["skip_macos"]["default"] == false && i["arm64_optional"]["default"] == false
     exit(ok ? 0 : 1)' \
     && ok "ci.yml: release dry run and package tests only on manual dispatch, off by default, no secrets" || bad "ci.yml release dry-run jobs"
   # Dry run: workflow_dispatch builds and tests everything but only a tag push publishes.
@@ -107,45 +108,72 @@ if command -v ruby >/dev/null 2>&1; then
     d = YAML.load_file(".github/workflows/release.yml"); on = d["on"] || d[true]; j = d["jobs"]
     disp = on["workflow_dispatch"]; plan = j["plan"]["outputs"]
     pk = j["custom-release-packages"]; host = j["host"]
+    inp = disp && disp["inputs"]
     ok = on.key?("push") && on["push"]["tags"].is_a?(Array) &&
-      disp && disp["inputs"]["draft_release"]["type"] == "boolean" && disp["inputs"]["draft_release"]["default"] == false &&
+      inp && %w[draft_release skip_macos arm64_optional].all? { |k| inp[k]["type"] == "boolean" && inp[k]["default"] == false } &&
       on.key?("workflow_call") &&
       plan["publishing"] == "${{ github.event_name == \x27push\x27 }}" &&
       plan["tag"].start_with?("${{ github.event_name == \x27push\x27 &&") &&
       j["build-local-artifacts"]["if"].include?("github.event_name == \x27workflow_dispatch\x27") &&
       host["if"].include?("needs.plan.outputs.publishing == \x27true\x27") &&
       pk["needs"].include?("build-global-artifacts") &&
-      d["concurrency"]["cancel-in-progress"] == "${{ github.event_name != \x27push\x27 }}" &&
-      d["permissions"] == { "contents" => "write", "actions" => "read" }
+      d["concurrency"]["cancel-in-progress"] == "${{ github.event_name != \x27push\x27 }}"
     exit(ok ? 0 : 1)' \
     && ok "release.yml: workflow_dispatch dry run builds everything, publishes only on a tag push; packages wait for sha256.sum; older dry runs cancelled, tag runs never" \
     || bad "release.yml dry-run wiring"
   ruby -ryaml -e '
+    d = YAML.load_file(".github/workflows/release.yml"); j = d["jobs"]
+    w = j.select { |_, x| x["permissions"] && x["permissions"]["contents"] == "write" }.keys.sort
+    ok = d["permissions"] == { "contents" => "read", "actions" => "read" } && w == %w[announce custom-release-packages host] &&
+      j.all? { |_, x| x["uses"] || x["timeout-minutes"].is_a?(Integer) } && j["build-local-artifacts"]["timeout-minutes"] <= 60
+    exit(ok ? 0 : 1)' \
+    && ok "release.yml: contents: read by default, write only on host, announce and the packages call (draft); every job has timeout-minutes" \
+    || bad "release.yml permissions / timeouts"
+  grep -A2 '^\[dist.github-custom-runners\]$' dist-workspace.toml | grep -qx 'aarch64-apple-darwin = "macos-15-intel"' \
+    && ok "dist-workspace.toml: Apple silicon archive cross-built on macos-15-intel (D31)" || bad "no aarch64-apple-darwin custom runner"
+  ruby -ryaml -e '
     j = YAML.load_file(".github/workflows/release-packages.yml")["jobs"]
-    t = j["tests"]; dr = j["draft-release"]; run = dr["steps"].map { |s| s["run"].to_s }.join("\n")
+    t = j["tests"]; dr = j["draft-release"]; st = dr["steps"]; run = st.map { |s| s["run"].to_s }.join("\n")
+    del = st.last
     ok = t["uses"] == "./.github/workflows/package-tests.yml" && t["needs"] == "packages" &&
+      %w[skip_macos arm64_optional].all? { |k| t["with"][k] == "${{ github.event_name == \x27workflow_dispatch\x27 && github.event.inputs.#{k} == \x27true\x27 }}" } &&
       dr["if"] == "github.event_name == \x27workflow_dispatch\x27 && github.event.inputs.draft_release == \x27true\x27" &&
       dr["needs"] == "packages" && dr["permissions"] == { "contents" => "write" } &&
-      run =~ /gh release create "\$tag" --draft / && run !~ /--draft=false|gh release edit|git push|git tag|--prerelease/ &&
-      run.include?("sha256sum -c --strict sha256.sum") && run.include?("git/ref/tags/")
+      run =~ /gh release create "\$tag" --draft --prerelease / && run !~ /--draft=false|gh release edit|git push|git tag / &&
+      run.include?("sha256sum -c --strict sha256.sum") && run.include?("git/ref/tags/") &&
+      del["if"].to_s.start_with?("always()") && del["run"].include?("gh release delete \"$TAG\" --yes")
     exit(ok ? 0 : 1)' \
-    && ok "release-packages.yml: install tests before the release; draft release only on a dry run with draft_release, never published, verified, no tag" \
+    && ok "release-packages.yml: install tests before the release (relaxed only by hand); draft pre-release only on a dry run, verified, always deleted, no tag" \
     || bad "release-packages.yml tests/draft wiring"
   ruby -ryaml -e '
     d = YAML.load_file(".github/workflows/package-tests.yml"); on = d["on"] || d[true]; j = d["jobs"]
     steps = j.values.flat_map { |x| x["steps"] }; runs = steps.map { |s| s["run"].to_s }.join("\n")
     up = steps.select { |s| s["uses"].to_s.start_with?("actions/upload-artifact") }
-    ok = on["workflow_call"] && on["workflow_dispatch"]["inputs"]["run_id"]["required"] &&
-      j["homebrew"]["strategy"]["matrix"]["os"].sort == %w[macos-15 macos-15-intel] && j["homebrew"]["if"].include?("skip_macos") &&
+    hb = j["homebrew"]
+    ok = on["workflow_call"] && !on.key?("workflow_dispatch") && !d.key?("concurrency") &&
+      hb["strategy"]["matrix"]["os"].sort == %w[macos-15 macos-15-intel] && hb["if"].include?("skip_macos") &&
+      hb["continue-on-error"] == "${{ matrix.os == \x27macos-15\x27 && inputs.arm64_optional }}" &&
       j["deb"]["strategy"]["matrix"]["runner"].sort == %w[ubuntu-24.04-arm ubuntu-latest] &&
-      j["rpm"]["strategy"]["matrix"]["runner"].sort == %w[ubuntu-24.04-arm ubuntu-latest] && j["rpm"]["container"].to_s.start_with?("fedora") &&
+      j["rpm"]["strategy"]["matrix"]["runner"].sort == %w[ubuntu-24.04-arm ubuntu-latest] && j["rpm"]["container"] == "fedora:45" &&
       runs.include?("tests/packaging/assets.sh") && runs.include?("tests/packaging/linux-pkg.sh deb") &&
       runs.include?("tests/packaging/linux-pkg.sh rpm") && runs.include?("tests/packaging/brew.sh") &&
+      runs.include?("tests/packaging/macos-archives.sh") &&
       runs.include?("packaging/install-nfpm.sh") && runs.include?("tests/packaging/make-old-release.sh") &&
+      !runs.include?("${{") && j.all? { |_, x| x["timeout-minutes"] } &&
       !up.empty? && up.all? { |s| !s["with"]["name"].to_s.start_with?("artifacts-") }
     exit(ok ? 0 : 1)' \
-    && ok "package-tests.yml: assets, deb + rpm (x86_64, arm64), Homebrew (macos-15, macos-15-intel); its own uploads never named artifacts-* (not released)" \
+    && ok "package-tests.yml: assets, deb + rpm (x86_64, arm64, fedora:45), Homebrew (macos-15-intel, macos-15: optional only by hand); no expressions in run scripts; no workflow concurrency; uploads never named artifacts-*" \
     || bad "package-tests.yml layout"
+  # Hand-written workflows: every action pinned to a full commit SHA.
+  n=$(grep -hE '^\s*(- )?uses: ' .github/workflows/ci.yml .github/workflows/release-packages.yml .github/workflows/package-tests.yml \
+    | grep -vE 'uses: \./' | grep -vcE 'uses: [^@ ]+@[0-9a-f]{40}( |$)')
+  [ "$n" = 0 ] && ok "ci.yml, release-packages.yml, package-tests.yml: every action pinned to a commit SHA" || bad "$n unpinned actions"
+  ruby -ryaml -e '
+    d = YAML.load_file(".github/workflows/ci.yml"); st = d["jobs"]["release-config"]["steps"].find { |s| s["name"].to_s.include?("dist") }
+    ok = d["concurrency"]["cancel-in-progress"] == "${{ github.event_name != \x27workflow_dispatch\x27 }}" &&
+      st["env"]["DIST_SHA256"] =~ /\A\h{64}\z/ && st["run"].include?("sha256sum -c") && !st["run"].include?("installer.sh")
+    exit(ok ? 0 : 1)' \
+    && ok "ci.yml: runs by hand are not cancelled; dist from its release tarball, sha256 checked (no curl | sh)" || bad "ci.yml concurrency / dist install"
 else
   echo "SKIP  YAML checks (no ruby)"
 fi
@@ -164,6 +192,7 @@ cat > "$W/nfpm" <<'EOF'
 # fake nfpm: package --config nfpm.yaml --packager P --target DIR
 [ "$1" = package ] && [ "$3" = nfpm.yaml ] && [ -f nfpm.yaml ] || { echo "bad args $*"; exit 1; }
 for f in kl kiteline LICENSE NOTICE; do [ -f "stage/$f" ] || { echo "no stage/$f"; exit 1; }; done
+for f in postinstall.sh preremove.sh; do [ -x "$f" ] || { echo "no $f next to nfpm.yaml"; exit 1; }; done
 [ -x stage/kl ] && [ -n "$VERSION" ] && [ -n "$ARCH" ] || { echo "env/mode"; exit 1; }
 echo "$5 $ARCH $VERSION" >> "$NFPM_LOG"
 pv=$(echo "$VERSION" | tr - '~')   # like nfpm: the package version of 1.2.3-rc.1 is 1.2.3~rc.1, also in the file name
@@ -211,22 +240,32 @@ touch "$W/sd/cfg/systemd/user/kiteline.service"
 sd CI=true FAKE_SYSTEMCTL_RC=0 XDG_CONFIG_HOME="$W/sd/cfg"; rc=$?; [ $rc = 1 ] && grep -q "FAIL  .*kiteline.service already exists" "$W/sd.log" && ok "systemd.sh: CI=true with an existing unit fails" || bad "systemd CI unit exists (rc $rc): $(cat "$W/sd.log")"
 sd KL_SYSTEMD_HOST=1 FAKE_SYSTEMCTL_RC=0 XDG_CONFIG_HOME="$W/sd/cfg"; rc=$?; [ $rc = 0 ] && grep -q "SKIP  .*already exists" "$W/sd.log" && ok "systemd.sh: existing unit outside CI skips" || bad "systemd host unit exists (rc $rc): $(cat "$W/sd.log")"
 
+# Package scripts: the upgrade note only on an upgrade, the removal note only on a real removal (deb + rpm args).
+ps() { sh "packaging/$1.sh" "${@:2}" 2>&1; }
+grep -q '^  postinstall: ./postinstall.sh$' packaging/nfpm.yaml && grep -q '^  preremove: ./preremove.sh$' packaging/nfpm.yaml \
+  && [ -z "$(ps postinstall configure '')" ] && [ -z "$(ps postinstall 1)" ] \
+  && ps postinstall configure 0.0.9 | grep -q 'run `kl install` again' && ps postinstall 2 | grep -q 'run `kl install` again' \
+  && ps preremove remove | grep -q 'run `kl uninstall`' && ps preremove 0 | grep -q 'run `kl uninstall`' \
+  && [ -z "$(ps preremove upgrade 0.2.0)" ] && [ -z "$(ps preremove 1)" ] \
+  && ok "nfpm scripts: 'kl install again' only on upgrade, 'kl uninstall' only on removal (deb and rpm arguments)" || bad "package scripts"
+
 # make-old-release.sh: the same archives with an older same-length version, for the upgrade tests.
 mkdir -p "$W/oldsrc/s"
 for t in aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
   mkdir -p "$W/oldsrc/s/kiteline-$t"
-  for b in kl kiteline; do printf 'ELF\0kl 9.8.7-rc.1\0' > "$W/oldsrc/s/kiteline-$t/$b"; chmod 755 "$W/oldsrc/s/kiteline-$t/$b"; done
+  for b in kl kiteline; do printf 'ELF\0KITELINE_VERSION=9.8.7-rc.1;\0x 9.8.7-rc.1 elsewhere\0' > "$W/oldsrc/s/kiteline-$t/$b"; chmod 755 "$W/oldsrc/s/kiteline-$t/$b"; done
   for f in LICENSE NOTICE README.md; do echo x > "$W/oldsrc/s/kiteline-$t/$f"; done
   tar -czf "$W/oldsrc/kiteline-$t.tar.gz" -C "$W/oldsrc/s" "kiteline-$t"
 done
 oldv=$(tests/packaging/make-old-release.sh "$W/oldsrc" "$W/oldout" 9.8.7-rc.1 2>"$W/old.err")
 mkdir -p "$W/oldx"; tar -xzf "$W/oldout/kiteline-x86_64-unknown-linux-musl.tar.gz" -C "$W/oldx"
-[ "$oldv" = "0.0.0-oooo" ] && grep -aq 'kl 0.0.0-oooo' "$W/oldx/kiteline-x86_64-unknown-linux-musl/kiteline" \
-  && ! grep -aq '9.8.7' "$W/oldx/kiteline-x86_64-unknown-linux-musl/kl" && [ -x "$W/oldx/kiteline-x86_64-unknown-linux-musl/kl" ] \
+[ "$oldv" = "0.0.0-oooo" ] && grep -aq 'KITELINE_VERSION=0.0.0-oooo;' "$W/oldx/kiteline-x86_64-unknown-linux-musl/kiteline" \
+  && ! grep -aq 'KITELINE_VERSION=9.8.7' "$W/oldx/kiteline-x86_64-unknown-linux-musl/kl" && grep -aq 'x 9.8.7-rc.1 elsewhere' "$W/oldx/kiteline-x86_64-unknown-linux-musl/kl" \
+  && [ -x "$W/oldx/kiteline-x86_64-unknown-linux-musl/kl" ] && grep -q "1 version record(s) 9.8.7-rc.1 -> 0.0.0-oooo" "$W/old.err" \
   && (cd "$W/oldout" && [ "$(grep -c . sha256.sum)" = 2 ] && while read -r h f; do [ "$(sha256_of "${f#\*}")" = "$h" ] || exit 1; done < sha256.sum) \
-  && ok "make-old-release.sh: archives with version $oldv (same length), sha256.sum" || bad "make-old-release: $oldv $(cat "$W/old.err")"
+  && ok "make-old-release.sh: only the version record replaced ($oldv, same length, count reported), sha256.sum" || bad "make-old-release: $oldv $(cat "$W/old.err")"
 tests/packaging/make-old-release.sh "$W/oldsrc" "$W/oldout2" 1.2.3 >/dev/null 2>&1 && bad "make-old-release accepted a version not in the binary" \
-  || ok "make-old-release.sh refuses when the version is not in the binary"
+  || ok "make-old-release.sh refuses when the binary has no version record for that version"
 
 rm "$W/rel/kiteline-x86_64-apple-darwin.tar.gz"
 if ! packaging/homebrew/gen-formula.sh 1.0.0 https://example.com "$W/rel" >/dev/null 2>"$W/gf.err" && grep -q missing "$W/gf.err"; then

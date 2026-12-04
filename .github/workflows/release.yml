@@ -15,7 +15,7 @@
 
 name: Release
 permissions:
-  "contents": "write"
+  "contents": "read"
   "actions": "read"
 
 # A newer dry run or pull request run on the same ref cancels the older one; tag runs are never cancelled.
@@ -50,10 +50,18 @@ on:
   workflow_dispatch:
     inputs:
       draft_release:
-        description: "Also upload the assets to a DRAFT release (creates no tag; delete it afterwards)"
+        description: "Also upload the assets to a DRAFT pre-release, check it and delete it (creates no tag)"
         type: boolean
         default: false
-  # The same dry run from ci.yml: Run workflow > release_dry_run.
+      skip_macos:
+        description: "Skip the Homebrew install tests (both macOS runners)"
+        type: boolean
+        default: false
+      arm64_optional:
+        description: "Do not fail when no macos-15 (arm64) runner picks up the Apple silicon Homebrew test"
+        type: boolean
+        default: false
+  # The same dry run from ci.yml: Run workflow > release_dry_run (same input names).
   workflow_call:
   push:
     tags:
@@ -63,6 +71,7 @@ jobs:
   # Run 'dist plan' (or host) to determine what tasks we need to do
   plan:
     runs-on: "ubuntu-22.04"
+    timeout-minutes: 15
     outputs:
       val: ${{ steps.plan.outputs.manifest }}
       tag: ${{ github.event_name == 'push' && github.ref_name || '' }}
@@ -123,6 +132,7 @@ jobs:
       # - N "local" tasks that build each platform's binaries and platform-specific installers
       matrix: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     container: ${{ matrix.container && matrix.container.image || null }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -186,6 +196,7 @@ jobs:
       - plan
       - build-local-artifacts
     runs-on: "ubuntu-22.04"
+    timeout-minutes: 20
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       BUILD_MANIFEST_NAME: target/distrib/global-dist-manifest.json
@@ -228,6 +239,9 @@ jobs:
             ${{ env.BUILD_MANIFEST_NAME }}
 
   custom-release-packages:
+    permissions:
+      "contents": "write"   # only for the dry-run draft release job
+      "actions": "read"
     needs:
       - plan
       - build-local-artifacts
@@ -237,6 +251,8 @@ jobs:
       plan: ${{ needs.plan.outputs.val }}
   # Determines if we should publish/announce
   host:
+    permissions:
+      "contents": "write"
     needs:
       - plan
       - build-local-artifacts
@@ -247,6 +263,7 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: "ubuntu-22.04"
+    timeout-minutes: 20
     outputs:
       val: ${{ steps.host.outputs.manifest }}
     steps:
@@ -305,6 +322,8 @@ jobs:
           gh release edit "${{ needs.plan.outputs.tag }}" --draft=false
 
   announce:
+    permissions:
+      "contents": "write"
     needs:
       - plan
       - host
@@ -313,6 +332,7 @@ jobs:
     # "host" however must run to completion, no skipping allowed!
     if: ${{ always() && needs.host.result == 'success' }}
     runs-on: "ubuntu-22.04"
+    timeout-minutes: 10
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:

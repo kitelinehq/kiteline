@@ -32,7 +32,7 @@ for pair in x86_64:amd64 aarch64:arm64; do
     [ -f "$d/$f" ] || { echo "kiteline-$t.tar.gz has no $f" >&2; exit 1; }
     cp "$d/$f" "$work/stage/"
   done
-  cp "$ROOT/packaging/nfpm.yaml" "$work/nfpm.yaml"
+  cp "$ROOT/packaging/nfpm.yaml" "$ROOT/packaging/postinstall.sh" "$ROOT/packaging/preremove.sh" "$work/"
   for p in deb rpm; do
     (cd "$work" && VERSION=$version ARCH=$arch "$NFPM" package --config nfpm.yaml --packager "$p" --target "$out/")
   done

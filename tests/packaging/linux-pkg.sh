@@ -7,6 +7,7 @@
 #  3. remove (apt-get remove | dnf remove): every packaged file is gone;
 #  4. upgrade: install OLD (dpkg -i | dnf install), then NEW over it (apt-get install | dnf upgrade): one package,
 #     VERSION (the packages are unsigned: rpm 6 refuses plain `rpm -i/-U` of them, dnf installs local files);
+#     the package scripts print "run `kl install` again" on upgrade only and "run `kl uninstall`" on removal only;
 #  5. purge (apt-get purge | rpm -e): every packaged file and /usr/share/doc/kiteline are gone, nothing registered.
 # Needs root or sudo; changes the system, so CI only (.github/workflows/package-tests.yml).
 # Usage: tests/packaging/linux-pkg.sh deb|rpm NEW_DIR VERSION OLD_DIR OLD_VERSION
@@ -94,6 +95,7 @@ step "2. fresh install"
 fresh "$new" >"$W/fresh.log" 2>&1 && ok "fresh install of $(basename "$new")" || bad "install: $(tail -20 "$W/fresh.log")"
 [[ "$(installed)" == *"$NEWPV"* ]] && ok "registered: $(installed)" || bad "registered: $(installed) (want $NEWPV)"
 check_bins "$V" fresh
+! grep -q 'kl install` again' "$W/fresh.log" && ok "fresh install: no upgrade note" || bad "fresh install printed the upgrade note"
 hash -r; [ "$(readlink -f "$(command -v kl)")" = /usr/bin/kl ] && ok "kl on PATH ($(command -v kl))" || bad "command -v kl: $(command -v kl)"
 H="$W/data"
 KITELINE_HOME=$H kl doctor >"$W/doc0.log" 2>&1; rc=$?
@@ -106,6 +108,7 @@ cat "$W/doc.log"
 step "3. remove"
 remove >"$W/rm.log" 2>&1 && ok "remove" || bad "remove: $(tail -20 "$W/rm.log")"
 check_gone remove
+grep -q 'run `kl uninstall`' "$W/rm.log" && ok "remove: note to run kl uninstall for the background service" || bad "remove: no kl uninstall note: $(tail -5 "$W/rm.log")"
 [ ! -e /usr/share/doc/kiteline ] && ok "remove: /usr/share/doc/kiteline gone" || bad "remove: /usr/share/doc/kiteline left: $(ls -la /usr/share/doc/kiteline)"
 gone remove && ok "not installed after remove: '$(installed)'" || bad "after remove: $(installed)"
 [ "$KIND" = deb ] && $SUDO dpkg --purge kiteline >/dev/null 2>&1
@@ -117,6 +120,7 @@ check_bins "$OLDV" old
 upgrade "$new" >"$W/up.log" 2>&1 && ok "upgrade to $(basename "$new")" || bad "upgrade: $(tail -20 "$W/up.log")"
 [ "$(installed | grep -c .)" = 1 ] && [[ "$(installed)" == *"$NEWPV"* ]] && ok "one package registered: $(installed)" || bad "after upgrade: $(installed)"
 check_bins "$V" upgraded
+grep -q 'run `kl install` again' "$W/up.log" && ! grep -q 'kl uninstall' "$W/up.log" && ok "upgrade: note to run kl install again (no removal note)" || bad "upgrade notes: $(tail -8 "$W/up.log")"
 KITELINE_HOME=$H kl doctor >/dev/null 2>&1 && ok "kl doctor after upgrade (same data folder)" || bad "doctor after upgrade"
 
 step "5. purge"

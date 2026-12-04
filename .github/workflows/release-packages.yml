@@ -24,11 +24,11 @@ jobs:
     env:
       PLAN: ${{ inputs.plan }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - name: Fetch the release archives
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: artifacts-build-local-*
           path: dist-archives/
@@ -47,25 +47,32 @@ jobs:
           set -x
           dpkg-deb --info packages/kiteline_*_amd64.deb
           dpkg-deb --contents packages/kiteline_*_amd64.deb | grep -E '/usr/bin/kl$'
+          dpkg-deb --info packages/kiteline_*_amd64.deb | grep -E '^ .* (postinst|prerm)$'
           command -v rpm || { sudo apt-get update -qq && sudo apt-get install -y -qq rpm; }
           rpm -qpil packages/kiteline-*.x86_64.rpm | grep -x /usr/bin/kl
+          rpm -qp --scripts packages/kiteline-*.x86_64.rpm | grep -F 'kl install'
           sh -n packages/install.sh
           ruby -c packages/kiteline.rb
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: artifacts-release-packages
           path: packages/*
 
-  # Install / upgrade / remove tests of every format, from the assets built above.
+  # Install / upgrade / remove tests of every format, from the assets built above. On a tag run every test
+  # blocks the release; the skip_macos / arm64_optional inputs exist only on a run by hand (dry run).
   tests:
     needs: packages
     permissions:
       contents: read
       actions: read
     uses: ./.github/workflows/package-tests.yml
+    with:
+      skip_macos: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.skip_macos == 'true' }}
+      arm64_optional: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.arm64_optional == 'true' }}
 
-  # Dry run only (in parallel with the tests): upload every asset to a DRAFT release named <tag>-draft.<run id> (a draft creates no tag
-  # and is not public), download them back and check them against sha256.sum. Delete it afterwards.
+  # Dry run only (in parallel with the tests): upload every asset to a DRAFT pre-release named
+  # <tag>-draft.<run id> (a draft creates no tag and is not public), download them back, check them against
+  # sha256.sum, and always delete the draft again at the end, also when a check failed.
   draft-release:
     needs: packages
     if: github.event_name == 'workflow_dispatch' && github.event.inputs.draft_release == 'true'
@@ -78,21 +85,22 @@ jobs:
       GH_REPO: ${{ github.repository }}
       PLAN: ${{ inputs.plan }}
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: artifacts-*
           path: artifacts/
           merge-multiple: true
-      - name: Create the draft release
+      - name: Create the draft pre-release
         run: |
           rm -f artifacts/*-dist-manifest.json
           tag="$(jq -r '.announcement_tag' <<<"$PLAN")-draft.${GITHUB_RUN_ID}"
+          [[ "$tag" =~ ^v[0-9A-Za-z.-]+-draft\.[0-9]+$ ]] || { echo "::error::bad tag $tag"; exit 1; }
           echo "TAG=$tag" >> "$GITHUB_ENV"
-          gh release create "$tag" --draft --target "$GITHUB_SHA" --title "$tag (dry run, do not publish)" \
-            --notes "Dry run of the release pipeline from $GITHUB_SHA. Delete this draft." artifacts/*
+          gh release create "$tag" --draft --prerelease --target "$GITHUB_SHA" --title "$tag (dry run, do not publish)" \
+            --notes "Dry run of the release pipeline from $GITHUB_SHA. Deleted at the end of the run." artifacts/*
       - name: Download the draft's assets and verify them
         run: |
-          gh release view "$TAG" --json isDraft,assets --jq '"draft: \(.isDraft), \(.assets | length) assets"'
+          gh release view "$TAG" --json isDraft,isPrerelease,assets --jq '"draft: \(.isDraft), pre-release: \(.isPrerelease), \(.assets | length) assets"'
           [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]
           gh release download "$TAG" -D downloaded
           (cd artifacts && ls | sort) > want.txt; (cd downloaded && ls | sort) > got.txt
@@ -101,3 +109,9 @@ jobs:
           for f in artifacts/*; do cmp "$f" "downloaded/$(basename "$f")"; done
           if gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then echo "::error::tag $TAG exists"; exit 1; fi
           echo "draft $TAG: every asset uploaded and verified; no tag created"
+      - name: Delete the draft
+        if: always() && env.TAG != ''
+        run: |
+          gh release delete "$TAG" --yes
+          if gh release view "$TAG" >/dev/null 2>&1; then echo "::error::draft $TAG still exists"; exit 1; fi
+          echo "draft $TAG deleted"

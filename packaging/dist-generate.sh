@@ -5,11 +5,15 @@
 #  2. drop `secrets: inherit` from that call (the packages job needs no secrets);
 #  3. create the GitHub Release as a draft, upload every asset, then publish it, so `releases/latest` never
 #     points at a release whose archives or sha256.sum are still uploading;
-#  4. a dry run by hand: `workflow_dispatch` (or `workflow_call` from ci.yml) builds everything and runs the package install tests like a tag
-#     does, but never publishes (only a tag push publishes; input draft_release adds a throwaway DRAFT
-#     release, which creates no tag). A newer dispatch / PR run on a ref cancels the older one; tag runs never;
+#  4. a dry run by hand: `workflow_dispatch` (or `workflow_call` from ci.yml) builds everything and runs the
+#     package install tests like a tag does, but never publishes (only a tag push publishes; input
+#     draft_release adds a throwaway DRAFT pre-release, deleted again, which creates no tag; skip_macos /
+#     arm64_optional relax the Homebrew tests, only by hand). A newer dispatch / PR run on a ref cancels the
+#     older one; tag runs never;
 #  5. the packages job (and its install tests) also waits for the global build, so it sees sha256.sum;
-#  6. `actions: read` for the token: the install tests can fetch the artifacts of an earlier run.
+#  6. least privilege: `contents: read` + `actions: read` (the install tests can fetch the artifacts of an
+#     earlier run); `contents: write` only on host, announce and the packages call (dry-run draft release);
+#  7. timeout-minutes on every job.
 # `allow-dirty = ["ci"]` in dist-workspace.toml keeps `dist plan`/`dist host` from rejecting the patched
 # file, but also makes `dist generate` refuse, so it is commented out for the generate run.
 # Usage: packaging/dist-generate.sh [--check]   (--check: fail if the committed release.yml is stale)
@@ -28,18 +32,29 @@ perl -pi -e 's#^(\s*)gh release create (.*) artifacts/\*$#$1gh release create $2
 # 4. Only a tag push publishes: `!github.event.pull_request` (also true for a dispatch) -> "the event is a push".
 n=$(grep -c '!github\.event\.pull_request' "$WF" || true); [ "$n" = 4 ] || die "expected 4 pull_request tests in $WF, found $n"
 perl -pi -e "s#!github\.event\.pull_request#github.event_name == 'push'#g" "$WF"
-perl -0pi -e 's#\non:\n  pull_request:\n#\non:\n  pull_request:\n  \# Dry run by hand (packaging/dist-generate.sh): builds and tests everything, never publishes.\n  workflow_dispatch:\n    inputs:\n      draft_release:\n        description: "Also upload the assets to a DRAFT release (creates no tag; delete it afterwards)"\n        type: boolean\n        default: false\n  \# The same dry run from ci.yml: Run workflow > release_dry_run.\n  workflow_call:\n#' "$WF"
-perl -0pi -e 's#\npermissions:\n  "contents": "write"\n#\npermissions:\n  "contents": "write"\n  "actions": "read"\n\n\# A newer dry run or pull request run on the same ref cancels the older one; tag runs are never cancelled.\nconcurrency:\n  group: release-\$\{\{ github.event_name \}\}-\$\{\{ github.ref \}\}\n  cancel-in-progress: \$\{\{ github.event_name != \x27push\x27 \}\}\n#' "$WF"
+perl -0pi -e 's#\non:\n  pull_request:\n#\non:\n  pull_request:\n  \# Dry run by hand (packaging/dist-generate.sh): builds and tests everything, never publishes.\n  workflow_dispatch:\n    inputs:\n      draft_release:\n        description: "Also upload the assets to a DRAFT pre-release, check it and delete it (creates no tag)"\n        type: boolean\n        default: false\n      skip_macos:\n        description: "Skip the Homebrew install tests (both macOS runners)"\n        type: boolean\n        default: false\n      arm64_optional:\n        description: "Do not fail when no macos-15 (arm64) runner picks up the Apple silicon Homebrew test"\n        type: boolean\n        default: false\n  \# The same dry run from ci.yml: Run workflow > release_dry_run (same input names).\n  workflow_call:\n#' "$WF"
+# 6. Least privilege: read by default (actions: read lets the install tests fetch an earlier run's
+#    artifacts); contents: write only where a release is written: host, announce, and the packages call
+#    (its only writing job is the dry-run draft release, see release-packages.yml).
+perl -0pi -e 's#\npermissions:\n  "contents": "write"\n#\npermissions:\n  "contents": "read"\n  "actions": "read"\n\n\# A newer dry run or pull request run on the same ref cancels the older one; tag runs are never cancelled.\nconcurrency:\n  group: release-\$\{\{ github.event_name \}\}-\$\{\{ github.ref \}\}\n  cancel-in-progress: \$\{\{ github.event_name != \x27push\x27 \}\}\n#' "$WF"
+for j in host announce; do
+  perl -0pi -e "s#\n  $j:\n#\n  $j:\n    permissions:\n      \"contents\": \"write\"\n#" "$WF"
+done
+perl -0pi -e 's#\n  custom-release-packages:\n#\n  custom-release-packages:\n    permissions:\n      "contents": "write"   \# only for the dry-run draft release job\n      "actions": "read"\n#' "$WF"
 perl -pi -e 's#^(    if: .*pr_run_mode == \x27upload\x27)\) \}\}$#$1 || github.event_name == \x27workflow_dispatch\x27) }}#' "$WF"
 # 5. The packages job also needs the global artifacts (sha256.sum).
-perl -0pi -e 's#(  custom-release-packages:\n    needs:\n      - plan\n      - build-local-artifacts\n)#$1      - build-global-artifacts\n#' "$WF"
+perl -0pi -e 's#(  custom-release-packages:\n(?:    .*\n|      .*\n)*?    needs:\n      - plan\n      - build-local-artifacts\n)#$1      - build-global-artifacts\n#' "$WF"
+# 7. Time limits: a stuck job fails instead of holding the release for GitHub's 6 hours.
+perl -0pi -e 's#(\n  plan:\n    runs-on: .*\n)#$1    timeout-minutes: 15\n#; s#(\n    runs-on: \$\{\{ matrix\.runner \}\}\n)#$1    timeout-minutes: 60\n#; s#(\n  build-global-artifacts:\n(?:    .*\n|      .*\n)*?    runs-on: .*\n)#$1    timeout-minutes: 20\n#; s#(\n  host:\n(?:    .*\n|      .*\n)*?    runs-on: .*\n)#$1    timeout-minutes: 20\n#; s#(\n  announce:\n(?:    .*\n|      .*\n)*?    runs-on: .*\n)#$1    timeout-minutes: 10\n#' "$WF"
 if grep -q 'uses: \$/' "$WF"; then die "unpatched custom job reference left in $WF"; fi
 if grep -q 'secrets: inherit' "$WF"; then die "secrets: inherit left in $WF"; fi
 grep -q -- '--draft artifacts/\*$' "$WF" && grep -q 'gh release edit .* --draft=false$' "$WF" || die "draft release patch failed in $WF"
-grep -q '^  workflow_dispatch:$' "$WF" && grep -q '^  workflow_call:$' "$WF" || die "workflow_dispatch/workflow_call patch failed in $WF"
-grep -q '^  "actions": "read"$' "$WF" && grep -q '^concurrency:$' "$WF" || die "permissions/concurrency patch failed in $WF"
+grep -q '^  workflow_dispatch:$' "$WF" && grep -q '^  workflow_call:$' "$WF" && grep -q '^      arm64_optional:$' "$WF" || die "workflow_dispatch/workflow_call patch failed in $WF"
+grep -q '^  "contents": "read"$' "$WF" && grep -q '^  "actions": "read"$' "$WF" && grep -q '^concurrency:$' "$WF" || die "permissions/concurrency patch failed in $WF"
+[ "$(grep -c '^      "contents": "write"' "$WF")" = 3 ] || die "job permissions patch failed in $WF"
+[ "$(grep -c '^    timeout-minutes: ' "$WF")" = 5 ] || die "timeout patch failed in $WF"
 grep -q "pr_run_mode == 'upload' || github.event_name == 'workflow_dispatch') }}\$" "$WF" || die "build-local dispatch patch failed in $WF"
-grep -A4 '^  custom-release-packages:$' "$WF" | grep -q -- '- build-global-artifacts$' || die "packages needs patch failed in $WF"
+grep -A8 '^  custom-release-packages:$' "$WF" | grep -q -- '- build-global-artifacts$' || die "packages needs patch failed in $WF"
 if [[ "${1:-}" == "--check" ]]; then
   if diff -u "$wf_keep" "$WF"; then echo "release.yml is up to date"
   else cp "$wf_keep" "$WF"; echo "release.yml is stale: run packaging/dist-generate.sh" >&2; exit 1; fi

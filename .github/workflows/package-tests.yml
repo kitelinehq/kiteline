@@ -1,14 +1,18 @@
 # Install tests of the real release assets, every format, on real machines:
-#   assets    - the 4 archives, sha256.sum and *.sha256, archive contents, binary types, the formula and
-#               install.sh from the archives (tests/packaging/assets.sh)
-#   deb       - Ubuntu x86_64 and arm64: apt/dpkg install, upgrade over an older package, remove, purge
-#   rpm       - Fedora (container) x86_64 and arm64: dnf/rpm, the same    (tests/packaging/linux-pkg.sh)
-#   homebrew  - macos-15 (Apple silicon) and macos-15-intel: local tap, brew install, test, kl doctor,
-#               upgrade from an older formula, uninstall, nothing left   (tests/packaging/brew.sh)
-# The older packages / formula to upgrade from are the same archives with the version string replaced
-# (tests/packaging/make-old-release.sh), packaged with the same pinned nfpm.
+#   assets        - the 4 archives, sha256.sum and *.sha256, archive contents, binary types, the formula and
+#                   install.sh from the archives (tests/packaging/assets.sh)
+#   old-packages  - the older .deb/.rpm to upgrade from: the same archives with kl's version record replaced
+#                   (tests/packaging/make-old-release.sh), packaged with the same pinned nfpm
+#   deb           - Ubuntu x86_64 and arm64: apt/dpkg install, upgrade over an older package, remove, purge
+#   rpm           - Fedora 45 (container) x86_64 and arm64: dnf/rpm, the same  (tests/packaging/linux-pkg.sh)
+#   homebrew      - macos-15-intel and macos-15 (Apple silicon): the macOS archives (the Apple silicon one is
+#                   cross-built on Intel: lipo -archs, codesign -v, and run on macos-15), then a local tap:
+#                   brew install, test, kl doctor, upgrade from an older formula, uninstall, nothing left
+#                   (tests/packaging/macos-archives.sh, tests/packaging/brew.sh)
 # Runs inside every Release run (release-packages.yml, before anything is published), or by hand on the
-# artifacts of an earlier Release run: Actions > package-tests > Run workflow > run_id.
+# artifacts of an earlier Release run (ci.yml: Run workflow > package_tests_run_id).
+# Inputs (by hand only; a tag run always runs everything, all blocking): skip_macos skips the Homebrew jobs;
+# arm64_optional lets the macos-15 job fail (e.g. GitHub assigns no arm64 runner) without failing the run.
 name: package-tests
 
 on:
@@ -20,14 +24,7 @@ on:
       skip_macos:
         type: boolean
         default: false
-  workflow_dispatch:
-    inputs:
-      run_id:
-        description: "ID of the Release run (dry run or tag) whose artifacts to test"
-        required: true
-        type: string
-      skip_macos:
-        description: "Skip the Homebrew jobs (macOS)"
+      arm64_optional:
         type: boolean
         default: false
 
@@ -35,20 +32,16 @@ permissions:
   contents: read
   actions: read
 
-concurrency:
-  group: package-tests-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
-
 jobs:
   assets:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - name: Fetch the release assets
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: artifacts-*
           path: assets/
@@ -56,7 +49,10 @@ jobs:
           run-id: ${{ inputs.run_id || github.run_id }}
           github-token: ${{ inputs.run_id != '' && github.token || '' }}
       - name: Check the assets
-        run: tests/packaging/assets.sh assets "$(jq -r '.releases[0].app_version' assets/plan-dist-manifest.json)" "$GITHUB_REPOSITORY"
+        run: |
+          v=$(jq -r '.releases[0].app_version' assets/plan-dist-manifest.json)
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::bad version '$v'"; exit 1; }
+          tests/packaging/assets.sh assets "$v" "$GITHUB_REPOSITORY"
 
   old-packages:
     runs-on: ubuntu-latest
@@ -65,27 +61,30 @@ jobs:
       version: ${{ steps.old.outputs.version }}
       old_version: ${{ steps.old.outputs.old_version }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - name: Fetch the release archives
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: artifacts-*
           path: assets/
           merge-multiple: true
           run-id: ${{ inputs.run_id || github.run_id }}
           github-token: ${{ inputs.run_id != '' && github.token || '' }}
-      - name: Older .deb/.rpm to upgrade from (same archives, older version string, pinned nfpm)
+      - name: Older .deb/.rpm to upgrade from (same archives, older version record, pinned nfpm)
         id: old
         run: |
+          semver='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
           version=$(jq -r '.releases[0].app_version' assets/plan-dist-manifest.json)
+          [[ "$version" =~ $semver ]] || { echo "::error::bad version '$version'"; exit 1; }
           nfpm=$(packaging/install-nfpm.sh "$RUNNER_TEMP/nfpm")
           old=$(tests/packaging/make-old-release.sh assets old-archives "$version")
+          [[ "$old" =~ $semver ]] || { echo "::error::bad old version '$old'"; exit 1; }
           NFPM=$nfpm packaging/build-packages.sh old-archives old-packages "$old" "v$old" "$GITHUB_REPOSITORY"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "old_version=$old" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           # not "artifacts-*": never attached to a release
           name: test-old-packages
@@ -102,23 +101,26 @@ jobs:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.old-packages.outputs.version }}
+      OLD_VERSION: ${{ needs.old-packages.outputs.old_version }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: artifacts-release-packages
           path: assets/
           merge-multiple: true
           run-id: ${{ inputs.run_id || github.run_id }}
           github-token: ${{ inputs.run_id != '' && github.token || '' }}
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-old-packages
           path: old/
       - name: apt/dpkg install, upgrade, remove, purge
-        run: tests/packaging/linux-pkg.sh deb assets "${{ needs.old-packages.outputs.version }}" old "${{ needs.old-packages.outputs.old_version }}"
+        run: tests/packaging/linux-pkg.sh deb assets "$VERSION" old "$OLD_VERSION"
 
   rpm:
     needs: old-packages
@@ -127,48 +129,60 @@ jobs:
       matrix:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    container: fedora:latest
+    container: fedora:45
     timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.old-packages.outputs.version }}
+      OLD_VERSION: ${{ needs.old-packages.outputs.old_version }}
     steps:
       - name: Tools
         run: dnf install -y -q --setopt=install_weak_deps=False tar gzip gawk && cat /etc/fedora-release && uname -m
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: artifacts-release-packages
           path: assets/
           merge-multiple: true
           run-id: ${{ inputs.run_id || github.run_id }}
           github-token: ${{ inputs.run_id != '' && github.token || '' }}
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-old-packages
           path: old/
       - name: dnf/rpm install, upgrade, remove
-        run: tests/packaging/linux-pkg.sh rpm assets "${{ needs.old-packages.outputs.version }}" old "${{ needs.old-packages.outputs.old_version }}"
+        run: tests/packaging/linux-pkg.sh rpm assets "$VERSION" old "$OLD_VERSION"
 
   homebrew:
     if: ${{ !inputs.skip_macos }}
     strategy:
       fail-fast: false
       matrix:
-        # macos-15: Apple silicon (/opt/homebrew). macos-15-intel: Intel (/usr/local).
-        os: [macos-15, macos-15-intel]
+        # macos-15-intel: Intel (/usr/local). macos-15: Apple silicon (/opt/homebrew).
+        os: [macos-15-intel, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # Blocking, except the Apple silicon job when arm64_optional is set by hand.
+    continue-on-error: ${{ matrix.os == 'macos-15' && inputs.arm64_optional }}
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - name: Fetch the release assets
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: artifacts-*
           path: assets/
           merge-multiple: true
           run-id: ${{ inputs.run_id || github.run_id }}
           github-token: ${{ inputs.run_id != '' && github.token || '' }}
+      - name: Version
+        run: |
+          v=$(jq -r '.releases[0].app_version' assets/plan-dist-manifest.json)
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::bad version '$v'"; exit 1; }
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+      - name: macOS archives (CPU types, code signature)
+        run: tests/packaging/macos-archives.sh assets "$VERSION"
       - name: brew install, test, doctor, upgrade, uninstall
-        run: tests/packaging/brew.sh assets "$(jq -r '.releases[0].app_version' assets/plan-dist-manifest.json)"
+        run: tests/packaging/brew.sh assets "$VERSION"

@@ -18,7 +18,15 @@ on:
         type: boolean
         default: false
       draft_release:
-        description: "With release_dry_run: also upload the assets to a DRAFT release (creates no tag; delete it afterwards)"
+        description: "With release_dry_run: also upload the assets to a DRAFT pre-release, check it, delete it (no tag)"
+        type: boolean
+        default: false
+      skip_macos:
+        description: "Release dry run / package tests: skip the Homebrew tests (both macOS runners)"
+        type: boolean
+        default: false
+      arm64_optional:
+        description: "Release dry run / package tests: do not fail when no macos-15 (arm64) runner picks up the Apple silicon test"
         type: boolean
         default: false
       package_tests_run_id:
@@ -33,21 +41,22 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A push or pull request cancels the older run on its ref; a run by hand is never cancelled by another one.
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Tools
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq tmux
           rustup component add clippy rustfmt
           tmux -V; node --version; cargo --version
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -60,7 +69,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Dependencies (cargo deny check, deny.toml)
-        uses: EmbarkStudios/cargo-deny-action@v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
       - name: Rust tests
@@ -96,14 +105,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Tools
         run: |
           brew install tmux
           rustup component add clippy rustfmt
           tmux -V; node --version; cargo --version; uname -m; sw_vers -productVersion
           command -v sha256sum || echo "no sha256sum (installer uses shasum -a 256)"
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -141,13 +150,13 @@ jobs:
     env:
       TARGET: x86_64-unknown-linux-musl
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Tools
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq musl-tools
           rustup target add "$TARGET"
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -178,10 +187,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - name: Install dist 0.34.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install dist 0.34.0 (release tarball, sha256 checked)
+        env:
+          DIST_SHA256: 7fee44ff3ff71ed0064b32d4ec62fee6b58bd37c5887b12a86aedddc5af0c7b5   # cargo-dist-x86_64-unknown-linux-gnu.tar.xz
         run: |
-          curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh | sh
+          f=cargo-dist-x86_64-unknown-linux-gnu.tar.xz
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 2 -o "$RUNNER_TEMP/$f" "https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/$f"
+          echo "$DIST_SHA256  $RUNNER_TEMP/$f" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP"
+          mkdir -p "$HOME/.cargo/bin" && mv "$RUNNER_TEMP/cargo-dist-x86_64-unknown-linux-gnu/dist" "$HOME/.cargo/bin/dist"
           dist --version
       - name: dist plan vs installer, workflows, packaging (fake nfpm)
         run: tests/e2e/release-config.sh
@@ -202,3 +217,5 @@ jobs:
     uses: ./.github/workflows/package-tests.yml
     with:
       run_id: ${{ inputs.package_tests_run_id }}
+      skip_macos: ${{ inputs.skip_macos }}
+      arm64_optional: ${{ inputs.arm64_optional }}
