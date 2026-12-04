@@ -5,7 +5,8 @@
 #  2. fresh install of NEW (apt-get install ./x.deb | dnf install ./x.rpm): kl/kiteline in /usr/bin report
 #     VERSION, `kl doctor` fails before `kl setup` and passes after it (throwaway KITELINE_HOME);
 #  3. remove (apt-get remove | dnf remove): every packaged file is gone;
-#  4. upgrade: install OLD (dpkg -i | rpm -i), then NEW over it (apt-get install | rpm -U): one package, VERSION;
+#  4. upgrade: install OLD (dpkg -i | dnf install), then NEW over it (apt-get install | dnf upgrade): one package,
+#     VERSION (the packages are unsigned: rpm 6 refuses plain `rpm -i/-U` of them, dnf installs local files);
 #  5. purge (apt-get purge | rpm -e): every packaged file and /usr/share/doc/kiteline are gone, nothing registered.
 # Needs root or sudo; changes the system, so CI only (.github/workflows/package-tests.yml).
 # Usage: tests/packaging/linux-pkg.sh deb|rpm NEW_DIR VERSION OLD_DIR OLD_VERSION
@@ -48,8 +49,8 @@ case "$KIND" in
     installed() { rpm -q --qf '%{NAME} %{VERSION}-%{RELEASE}\n' kiteline 2>/dev/null; }
     fresh() { $SUDO dnf install -y "$1"; }
     remove() { $SUDO dnf remove -y kiteline; }
-    install_old() { $SUDO rpm -i "$1"; }
-    upgrade() { $SUDO rpm -U "$1"; }
+    install_old() { $SUDO dnf install -y "$1"; }
+    upgrade() { $SUDO dnf upgrade -y "$1"; }
     purge() { $SUDO rpm -e kiteline; }
     pkgver() { rpm -qp --qf '%{VERSION}-%{RELEASE}' "$1"; }
     gone() { ! rpm -q kiteline >/dev/null 2>&1; }
@@ -65,7 +66,9 @@ files "$new" | sort > "$W/files"; cat "$W/files"
 for f in /usr/bin/kl /usr/bin/kiteline /usr/share/doc/kiteline/LICENSE /usr/share/doc/kiteline/NOTICE; do
   grep -qx "$f" "$W/files" || bad "package lacks $f"
 done
-[ "$(wc -l < "$W/files")" = 4 ] && ok "files: kl, kiteline, LICENSE, NOTICE" || bad "file list: $(tr '\n' ' ' < "$W/files")"
+if [ "$KIND" = deb ]; then dirs=$(dpkg-deb -c "$new" | awk '$1 ~ /^d/ { print $6 }'); else dirs=$(rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$new" | awk '$1 ~ /^d/ { print $2 }'); fi
+echo "$dirs" | grep -Eq '^\.?/usr/share/doc/kiteline/?$' && ok "the package owns /usr/share/doc/kiteline" || bad "/usr/share/doc/kiteline not owned: $dirs"
+[ "$(grep -c . "$W/files")" = 4 ] && ok "files: kl, kiteline, LICENSE, NOTICE" || bad "file list: $(tr '\n' ' ' < "$W/files")"
 if [ "$KIND" = deb ]; then
   [ "$(meta "$new" Architecture)" = "$arch" ] && ok "Architecture $arch" || bad "Architecture $(meta "$new" Architecture)"
   meta "$new" Recommends | grep -qw tmux && ok "Recommends tmux" || bad "Recommends: $(meta "$new" Recommends)"
@@ -91,7 +94,7 @@ step "2. fresh install"
 fresh "$new" >"$W/fresh.log" 2>&1 && ok "fresh install of $(basename "$new")" || bad "install: $(tail -20 "$W/fresh.log")"
 [[ "$(installed)" == *"$NEWPV"* ]] && ok "registered: $(installed)" || bad "registered: $(installed) (want $NEWPV)"
 check_bins "$V" fresh
-[ "$(command -v kl)" = /usr/bin/kl ] && ok "kl on PATH" || bad "command -v kl: $(command -v kl)"
+hash -r; [ "$(readlink -f "$(command -v kl)")" = /usr/bin/kl ] && ok "kl on PATH ($(command -v kl))" || bad "command -v kl: $(command -v kl)"
 H="$W/data"
 KITELINE_HOME=$H kl doctor >"$W/doc0.log" 2>&1; rc=$?
 [ $rc != 0 ] && grep -q "no phone password" "$W/doc0.log" && ok "kl doctor before setup: fails with 'no phone password'" || bad "doctor before setup (rc $rc): $(cat "$W/doc0.log")"
@@ -103,6 +106,7 @@ cat "$W/doc.log"
 step "3. remove"
 remove >"$W/rm.log" 2>&1 && ok "remove" || bad "remove: $(tail -20 "$W/rm.log")"
 check_gone remove
+[ ! -e /usr/share/doc/kiteline ] && ok "remove: /usr/share/doc/kiteline gone" || bad "remove: /usr/share/doc/kiteline left: $(ls -la /usr/share/doc/kiteline)"
 gone remove && ok "not installed after remove: '$(installed)'" || bad "after remove: $(installed)"
 [ "$KIND" = deb ] && $SUDO dpkg --purge kiteline >/dev/null 2>&1
 
@@ -120,7 +124,7 @@ purge >"$W/purge.log" 2>&1 && ok "purge" || bad "purge: $(tail -20 "$W/purge.log
 check_gone purge
 [ ! -e /usr/share/doc/kiteline ] && ok "/usr/share/doc/kiteline gone" || bad "/usr/share/doc/kiteline left: $(ls -la /usr/share/doc/kiteline)"
 gone purge && ok "nothing registered: '$(installed)'" || bad "after purge: $(installed)"
-[ -z "$(command -v kl)" ] && ok "kl no longer on PATH" || bad "kl still at $(command -v kl)"
+hash -r; [ -z "$(command -v kl)" ] && ok "kl no longer on PATH" || bad "kl still at $(command -v kl)"
 
 echo; echo "$PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

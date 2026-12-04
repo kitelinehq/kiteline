@@ -26,6 +26,11 @@ contents:
     dst: /usr/bin/kiteline
     file_info:
       mode: 0755
+  # Owned by the package, so rpm -e / dnf remove also removes the folder (dpkg removes empty folders anyway).
+  - dst: /usr/share/doc/kiteline
+    type: dir
+    file_info:
+      mode: 0755
   - src: ./stage/LICENSE
     dst: /usr/share/doc/kiteline/LICENSE
   - src: ./stage/NOTICE
