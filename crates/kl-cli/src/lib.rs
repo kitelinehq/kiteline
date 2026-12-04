@@ -465,7 +465,14 @@ fn devices(action: DeviceCmd) -> anyhow::Result<()> {
                     DeviceStatus::Approved => "approved",
                     DeviceStatus::Pending => "PENDING ",
                 };
-                println!("{:<14} {status}  {:<10} last seen {} from {}", d.id, d.name, d.last_seen_at.format("%Y-%m-%d %H:%M"), d.last_ip);
+                let commit = if d.may_commit { "  may commit and push" } else { "" };
+                println!(
+                    "{:<14} {status}  {:<10} last seen {} from {}{commit}",
+                    d.id,
+                    d.name,
+                    d.last_seen_at.format("%Y-%m-%d %H:%M"),
+                    d.last_ip
+                );
             }
         }
         DeviceCmd::Approve { id } => {

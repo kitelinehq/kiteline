@@ -5,6 +5,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod changes;
 pub mod codex;
 pub mod git;
 pub mod hooks;
@@ -50,7 +51,8 @@ pub fn router(app: Arc<App>, https: bool) -> Router {
         .route("/api/push/subscription", put(push::subscribe).delete(push::unsubscribe))
         .route("/api/push/settings", put(push::settings))
         .route("/api/push/test", post(push::test))
-        .route("/api/presence", post(push::presence));
+        .route("/api/presence", post(push::presence))
+        .merge(changes::routes());
     Router::new()
         .merge(api)
         .route("/", get(web::index))

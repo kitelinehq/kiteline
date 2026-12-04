@@ -211,7 +211,7 @@ pub async fn devices(State(app): State<AppState>, Authed(me): Authed) -> Json<Va
         .unwrap()
         .devices()
         .into_iter()
-        .map(|d| json!({ "id": d.id, "name": d.name, "status": d.status, "lastSeenAt": d.last_seen_at, "createdAt": d.created_at, "current": d.id == me.id }))
+        .map(|d| json!({ "id": d.id, "name": d.name, "status": d.status, "lastSeenAt": d.last_seen_at, "createdAt": d.created_at, "current": d.id == me.id, "mayCommit": d.may_commit }))
         .collect();
     Json(json!({ "devices": list }))
 }

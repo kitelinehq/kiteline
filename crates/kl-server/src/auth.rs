@@ -60,6 +60,9 @@ pub struct Device {
     /// may still hold such a subscription; it must not be accepted again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub push_gone: Vec<String>,
+    /// May commit and push from the Changes view. Off until this device turns it on for itself.
+    #[serde(default)]
+    pub may_commit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,6 +382,7 @@ impl AuthState {
             last_ip: ip.to_string(),
             push: None,
             push_gone: Vec::new(),
+            may_commit: false,
         };
         self.mutate(|ds| ds.push(device));
         let cookie = format!("{id}.{secret}");
