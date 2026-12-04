@@ -1,0 +1,87 @@
+/* Kiteline phone app: the Changes view (files list, diff, comment on a line, commit and push) and the
+   "May commit and push" switch in Settings. Same tokens as styles.css; diff lines are mono, + and − are spelled
+   out next to the colour so the change never depends on colour alone. */
+
+:root {
+  --add-bg: #e1f0e5; --add-sign: #1c6b3a;
+  --del-bg: #f8e1dd; --del-sign: #b3261e;
+  --hunk: #5f5a52;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --add-bg: #173021; --add-sign: #7fcf9a;
+    --del-bg: #3a1d1a; --del-sign: #ff8a80;
+    --hunk: #a8a095;
+  }
+}
+
+/* ---------- Conversation | Changes ---------- */
+.metaline:has(+ .stabs) { border-bottom: 0; padding-bottom: 0; }
+.stabs { flex: none; display: flex; gap: 4px; margin: 0 16px; border-bottom: 1px solid var(--line); }
+.stab { min-height: 44px; margin-bottom: -1px; padding: 0 12px; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--muted); font-size: 14px; font-weight: 550; cursor: pointer; }
+.stab:first-child { margin-left: -12px; }
+.stab[aria-current="page"] { color: var(--ink); border-bottom-color: var(--ink); }
+.stab:active { background: var(--press); }
+
+/* ---------- Files list ---------- */
+.cbar { align-items: center; border-top: 0; padding-block: 4px; }
+.cbar .cwhere { min-width: 0; overflow-wrap: anywhere; }
+.cbar .textbtn { flex: none; margin-right: -12px; }
+.cfiles { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
+.cfiles li { display: flex; align-items: center; border-bottom: 1px solid var(--line); }
+.cpick { flex: none; width: 22px; height: 22px; margin: 0 0 0 16px; accent-color: var(--ink); }
+.cfile { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 10px 16px; border: 0; background: none; text-align: left; cursor: pointer; }
+.cfile:active { background: var(--press); }
+.cst { flex: none; width: 20px; height: 20px; display: grid; place-items: center; border-radius: 4px; background: var(--raised); font: 400 12px/1 var(--mono); color: var(--muted); }
+.cst.added, .cst.untracked { color: var(--add-sign); background: var(--add-bg); }
+.cst.deleted { color: var(--del-sign); background: var(--del-bg); }
+.cst.conflict { color: var(--needs); background: var(--needs-bg); }
+.cpath { flex: 1; min-width: 0; font: 400 14px/20px var(--mono); overflow-wrap: anywhere; }
+.cnum { flex: none; display: flex; gap: 6px; font: 400 12px/16px var(--mono); font-variant-numeric: tabular-nums; }
+.cnum .plus { color: var(--add-sign); }
+.cnum .minus { color: var(--del-sign); }
+.cnum .m { color: var(--muted); }
+.cnote, .chint { margin: 12px 16px 0; font-size: 14px; line-height: 20px; color: var(--muted); }
+.cerr { margin: 12px 16px 0; }
+
+/* ---------- Commit and push ---------- */
+.cform { margin: 0 16px; }
+.cform textarea { min-height: 72px; resize: vertical; background: var(--page); }
+.cacts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+.cacts .btn:disabled { opacity: .5; cursor: default; }
+.cconfirm { flex-basis: 100%; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-box); background: var(--sheet); }
+.cconfirm p { margin: 0; font-size: 14px; line-height: 20px; }
+.cstatus { margin: 12px 16px 0; font-size: 14px; line-height: 20px; }
+.cstatus:empty { display: none; }
+.cstatus p { margin: 0; }
+.cstatus .cok { color: var(--ink); }
+.cout { margin: 8px 0 0; padding: 10px 12px; background: var(--term-bg); color: var(--term-fg); border: 1px solid var(--term-edge); border-radius: var(--r-ctl); font: 400 12px/16px var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow-y: auto; overscroll-behavior: contain; }
+
+/* ---------- Diff: one row per line, the whole row is the target ---------- */
+.diff { margin: 12px 0 0; border-top: 1px solid var(--line); font: 400 12px/18px var(--mono); }
+.diff .dl { display: grid; grid-template-columns: 3.5em 1.25em 1fr; width: 100%; min-height: 26px; padding: 4px 16px 4px 0; border: 0; background: none; color: var(--ink); text-align: left; font: inherit; cursor: pointer; }
+.diff button.dl:active { background: var(--press); }
+.diff .dl.add { background: var(--add-bg); }
+.diff .dl.del { background: var(--del-bg); }
+.diff .dl.hunk, .diff .dl.meta { display: block; padding: 6px 16px; color: var(--hunk); background: var(--raised); overflow-wrap: anywhere; cursor: default; }
+.diff .ln { padding-right: 8px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; user-select: none; }
+.diff .sg { color: var(--muted); user-select: none; }
+.diff .dl.add .sg { color: var(--add-sign); }
+.diff .dl.del .sg { color: var(--del-sign); }
+.diff .tx { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ccomment { padding: 12px 16px; border-block: 1px solid var(--line); background: var(--page); font-family: var(--sans); }
+.ccomment label { display: block; margin-bottom: 6px; font: 400 12px/16px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.ccomment textarea { background: var(--page); resize: vertical; }
+.ccomment .cstatus { margin: 8px 0 0; }
+.cstatus.err { color: var(--danger); }
+
+/* ---------- Settings: switch ---------- */
+.switch { flex: none; position: relative; width: 52px; height: 32px; border: 1px solid var(--field-line); border-radius: 999px; background: var(--raised); cursor: pointer; }
+.switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 24px; height: 24px; border-radius: 50%; background: var(--muted); }
+.switch[aria-checked="true"] { background: var(--ink); border-color: var(--ink); }
+.switch[aria-checked="true"]::after { left: 23px; background: var(--page); }
+.switch:disabled { opacity: .6; }
+@media (prefers-reduced-motion: no-preference) {
+  .switch::after { transition: left 120ms ease-out; }
+  .stab, .cfile, .diff button.dl { transition: background-color 120ms ease-out; }
+}

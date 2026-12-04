@@ -89,7 +89,7 @@ function setView(view) {
   const brand = BRAND_VIEWS.includes(view);
   $('#brand').hidden = !brand;
   $('#back').hidden = brand;
-  $('#backlabel').textContent = view === 'screen' ? 'Session' : 'Sessions';
+  $('#backlabel').textContent = view === 'screen' || view === 'changes' ? 'Session' : 'Sessions';
   $('#menu').hidden = view !== 'list' || !app.me;
   bar.classList.remove('ruled');
 }
@@ -669,7 +669,7 @@ async function openSession(id, push = true) {
   };
   d.fill = h('div', { class: 'fill' }, d.log, d.cards);
   d.cards.append(...[...cards.detail.values()].filter(c => !c.removed).sort((x, y) => byCreated(x.a, y.a)).map(c => c.el));
-  show(d.title, d.meta, d.fill, d.composer);
+  show(d.title, d.meta, sessionTabs(id, 'conversation'), d.fill, d.composer);
   rearm(cards.detail);
   renderMeta();
   renderCards();
@@ -1250,6 +1250,7 @@ async function settings(push = true) {
       [`${d.status.charAt(0).toUpperCase()}${d.status.slice(1)}, ${seen(d.lastSeenAt)} · `, h('span', { class: 'm', text: d.id })]))),
     h('p', { class: 'cap-note', text: 'To remove a device, on your computer:' }),
     desk('kl devices revoke <id>'),
+    r.ok ? commitSetting(devices) : null,
     h('div', { class: 'head' }, 'Notifications'), notif,
     // On an iPhone outside the Home Screen app, the Notifications part already says how to add it.
     standalone() || ios ? null : [h('div', { class: 'head' }, 'Home screen'),
@@ -1420,13 +1421,14 @@ function back() {
   if (history.state && (history.state.s || history.state.settings || history.state.new)) { history.back(); return; }
   // Opened directly from a link: Screen goes back to its conversation, everything else to the list.
   const q = new URLSearchParams(location.search);
-  history.replaceState(null, '', app.view === 'screen' && q.get('s') ? `/?s=${encodeURIComponent(q.get('s'))}` : '/');
+  history.replaceState(null, '', (app.view === 'screen' || app.view === 'changes') && q.get('s') ? `/?s=${encodeURIComponent(q.get('s'))}` : '/');
   route();
 }
 
 function route() {
   const q = new URLSearchParams(location.search);
   if (q.get('s') && q.has('screen')) return openScreen(q.get('s'), false);
+  if (q.get('s') && q.has('changes')) return openChanges(q.get('s'), false, q.get('file'));
   if (q.get('s')) return openSession(q.get('s'), false);
   if (q.has('settings')) return settings(false);
   if (q.has('new')) return newSession(false);
@@ -1531,7 +1533,7 @@ async function boot() {
   }
   if (d.status !== 'approved') { app.me = null; return pending(d); }
   // Already in the app (the event stream closed and came back): keep the view and anything typed in it.
-  const resume = !!app.me && ['list', 'detail', 'screen', 'settings', 'paired', 'new'].includes(app.view);
+  const resume = !!app.me && ['list', 'detail', 'screen', 'changes', 'settings', 'paired', 'new'].includes(app.view);
   app.me = d;
   reportPresence(looking());
   reconcilePush();

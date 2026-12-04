@@ -258,3 +258,17 @@ async fn commit_with_hooks_then_push_to_bare_remote() {
     let (s, b) = call(&r, send("POST", &format!("/api/sessions/{SID}/push"), &c, json!({"confirm": true}))).await;
     assert_eq!((s, b["code"].as_str()), (StatusCode::CONFLICT, Some("no_upstream")), "{b}");
 }
+
+#[tokio::test]
+async fn changes_view_assets_are_served_and_linked() {
+    let e = env();
+    let r = svc(&e.app);
+    for (path, mime) in [("/changes.js", "text/javascript"), ("/changes.css", "text/css")] {
+        let res = r.clone().oneshot(Request::get(path).header(header::HOST, "kl.test").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), mime, "{path}");
+    }
+    let (_, index) = call(&r, Request::get("/").header(header::HOST, "kl.test").body(Body::empty()).unwrap()).await;
+    let index = index.as_str().unwrap().to_string();
+    assert!(index.contains(r#"<script src="/changes.js" defer></script>"#) && index.contains(r#"href="/changes.css""#));
+}

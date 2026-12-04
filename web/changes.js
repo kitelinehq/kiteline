@@ -1,0 +1,255 @@
+// Kiteline phone app: the Changes view of a session (files the agent changed, their diffs, a comment on a line
+// sent to the agent, and commit / push for a phone allowed to). Loaded before app.js; uses its helpers (h, api,
+// show, setView, metaline, newId, clock…) only when called, so load order does not matter.
+'use strict';
+
+const changesUrl = (id, file) => `/?s=${encodeURIComponent(id)}&changes${file ? `&file=${encodeURIComponent(file)}` : ''}`;
+const CH_STATUS = { modified: 'M', added: 'A', deleted: 'D', untracked: 'U', conflict: '!', typechange: 'T' };
+const CH_WORD = { modified: 'modified', added: 'added', deleted: 'deleted', untracked: 'new file', conflict: 'conflict', typechange: 'type changed' };
+
+// Conversation | Changes, under the meta line. Switching replaces the history entry: the two are siblings.
+function sessionTabs(id, current) {
+  const tab = (key, label, go) => h('button', {
+    class: 'stab', type: 'button', 'aria-current': current === key ? 'page' : null,
+    onclick: () => { if (current !== key) go(); },
+  }, label);
+  return h('nav', { class: 'stabs', 'aria-label': 'Session views' },
+    tab('conversation', 'Conversation', () => { history.replaceState({ s: id }, '', `/?s=${encodeURIComponent(id)}`); openSession(id, false); }),
+    tab('changes', 'Changes', () => { history.replaceState({ s: id, changes: 1 }, '', changesUrl(id)); openChanges(id, false); }));
+}
+
+// ---------- Screens: Changes (files list, or one file's diff) ----------
+async function openChanges(id, push = true, file = null) {
+  if (push) history.pushState({ s: id, changes: 1, file }, '', changesUrl(id, file));
+  setView('changes');
+  if (file) $('#backlabel').textContent = 'Changes';
+  app.detailId = id;
+  const s = app.sessions.find(x => x.id === id);
+  const c = app.ch = { id, file, body: h('div', { class: 'cbody' }) };
+  const meta = h('div', { class: 'metaline' });
+  if (s) metaline(meta, s, false);
+  show(h('h1', { class: 'otitle', text: s ? s.title : 'Session' }), meta, sessionTabs(id, 'changes'), c.body);
+  if (file) await loadDiff(c); else await loadChanges(c);
+}
+
+const here = c => app.view === 'changes' && app.ch === c;
+
+function countsEl(f) {
+  if (f.binary) return h('span', { class: 'cnum' }, h('span', { class: 'm', text: 'binary' }));
+  if (f.added == null) return h('span', { class: 'cnum' });
+  return h('span', { class: 'cnum', 'aria-label': `${f.added} added, ${f.removed} removed` },
+    h('span', { class: 'plus', text: `+${f.added}` }), h('span', { class: 'minus', text: `−${f.removed}` }));
+}
+
+async function loadChanges(c, keep) {
+  const r = await api(`/api/sessions/${encodeURIComponent(c.id)}/changes`);
+  if (!here(c)) return;
+  if (r.status === 401 || r.status === 403) return boot();
+  if (!r.ok) { c.body.replaceChildren(h('p', { class: 'err cerr', role: 'alert', text: r.body.error || `Couldn't read the changes (${r.status}).` })); return; }
+  const b = c.sum = r.body;
+  if (!b.repo) { c.body.replaceChildren(h('p', { class: 'cnote', text: b.message || 'Not a git repository.' })); return; }
+  const where = b.detached ? 'detached HEAD' : b.branch || 'no branch';
+  const track = b.upstream ? [`→ ${b.upstream}`, b.ahead ? `${b.ahead} ahead` : '', b.behind ? `${b.behind} behind` : ''].filter(Boolean).join(' · ') : 'no upstream';
+  const refresh = h('button', { class: 'textbtn', type: 'button', onclick: () => loadChanges(c) }, 'Refresh');
+  const kids = [h('div', { class: 'figbar cbar' }, h('span', { class: 'cwhere', text: `${b.folder} · ${where} ${track}` }), refresh)];
+  const files = b.files || [];
+  c.pick = c.pick || new Set(files.map(f => f.path));
+  for (const p of [...c.pick]) if (!files.some(f => f.path === p)) c.pick.delete(p);
+  kids.push(h('div', { class: 'head' }, 'Changed files', h('span', { class: 'n', text: String(files.length + (b.moreFiles || 0)) })));
+  if (!files.length) kids.push(h('p', { class: 'cnote', text: 'No changes: the files match the last commit.' }));
+  else {
+    kids.push(h('ul', { class: 'cfiles' }, files.map(f => {
+      const pick = b.mayCommit ? h('input', { type: 'checkbox', class: 'cpick', 'aria-label': `Include ${f.path} in the commit`, checked: c.pick.has(f.path) || null,
+        onchange: e => { if (e.target.checked) c.pick.add(f.path); else c.pick.delete(f.path); updateCommit(c); } }) : null;
+      return h('li', {}, pick, h('button', { class: 'cfile', type: 'button', onclick: () => openChanges(c.id, true, f.path) },
+        h('span', { class: `cst ${f.status}`, title: CH_WORD[f.status] || f.status, 'aria-label': CH_WORD[f.status] || f.status, text: CH_STATUS[f.status] || '?' }),
+        h('span', { class: 'cpath', text: f.path }), countsEl(f)));
+    })));
+    if (b.moreFiles) kids.push(h('p', { class: 'cnote', text: `And ${b.moreFiles} more files: see them on the computer.` }));
+  }
+  kids.push(...actions(c, b, files, keep));
+  c.body.replaceChildren(...kids);
+  updateCommit(c);
+}
+
+// Commit and push, each behind a confirm step. Off for a phone without "May commit and push".
+function actions(c, b, files, keep) {
+  const out = [];
+  if (!b.mayCommit) {
+    if (files.length || b.ahead) out.push(h('p', { class: 'cnote', text: 'To commit and push from this phone, turn on “May commit and push” in Settings.' }));
+    return out;
+  }
+  const status = c.status = keep && c.status ? c.status : h('div', { class: 'cstatus', role: 'status' });
+  if (files.length) {
+    const ta = c.msg = h('textarea', { id: 'cmsg', class: 'field', rows: 2, placeholder: 'What changed and why' });
+    ta.value = (keep && c.draft) || '';
+    ta.addEventListener('input', () => { c.draft = ta.value; });
+    const go = c.commitBtn = h('button', { class: 'btn', type: 'button', onclick: () => confirmStep(c, row, commitLabel(c), 'Commit', () => doCommit(c)) });
+    const row = h('div', { class: 'cacts' }, go);
+    out.push(h('div', { class: 'head' }, 'Commit'), h('div', { class: 'cform' }, h('label', { class: 'vh', for: 'cmsg', text: 'Commit message' }), ta, row));
+  }
+  if (b.upstream && b.ahead && !b.detached) {
+    const n = b.ahead === 1 ? '1 commit' : `${b.ahead} commits`;
+    const go = h('button', { class: 'btn line', type: 'button', onclick: () => confirmStep(c, row, `Push ${n} on ${b.branch} to ${b.upstream}?`, 'Push', () => doPush(c)) }, `Push to ${b.upstream}`);
+    const row = h('div', { class: 'cacts' }, go);
+    out.push(h('div', { class: 'head' }, 'Push'), h('div', { class: 'cform' }, row));
+  }
+  out.push(status);
+  return out;
+}
+
+const commitLabel = c => { const n = c.pick.size; return `Commit ${n === 1 ? '1 file' : `${n} files`} to ${c.sum.detached ? 'detached HEAD' : c.sum.branch}? Hooks run on the computer.`; };
+
+function updateCommit(c) {
+  if (!c.commitBtn) return;
+  const n = c.pick.size;
+  c.commitBtn.textContent = n === 1 ? 'Commit 1 file' : `Commit ${n} files`;
+  c.commitBtn.disabled = !n;
+}
+
+// Replace a button row with "question · Cancel · Do it" until answered.
+function confirmStep(c, row, question, verb, run) {
+  if (c.msg && verb === 'Commit' && !c.msg.value.trim()) { setStatus(c, 'Write a commit message first.', true); c.msg.focus(); return; }
+  const before = [...row.childNodes];
+  const yes = h('button', { class: 'btn', type: 'button' }, verb);
+  const no = h('button', { class: 'btn line', type: 'button' }, 'Cancel');
+  const box = h('div', { class: 'cconfirm', role: 'group', 'aria-label': `Confirm ${verb.toLowerCase()}` }, h('p', { text: question }), h('div', { class: 'cacts' }, no, yes));
+  no.addEventListener('click', () => { row.replaceChildren(...before); before[0].focus(); });
+  yes.addEventListener('click', async () => { yes.disabled = true; no.disabled = true; setStatus(c, `${verb === 'Push' ? 'Pushing' : 'Committing'}…`); await run(); });
+  row.replaceChildren(box);
+  yes.focus();
+}
+
+function setStatus(c, text, bad, output) {
+  if (!c.status) return;
+  const out = output ? [h('pre', { class: 'cout', tabindex: '0', 'aria-label': 'Output', text: output })] : [];
+  c.status.replaceChildren(h('p', { class: bad ? 'err' : 'cok', text }), ...out);
+}
+
+async function doCommit(c) {
+  const paths = [...c.pick];
+  const r = await api(`/api/sessions/${encodeURIComponent(c.id)}/commit`, { method: 'POST', body: JSON.stringify({ message: c.msg.value, paths, confirm: true }) });
+  if (!here(c)) return;
+  if (r.ok) {
+    c.draft = '';
+    c.pick = null;
+    await loadChanges(c, true);
+    setStatus(c, `Committed ${r.body.commit} “${r.body.subject}”.`);
+  } else {
+    await loadChanges(c, true);
+    setStatus(c, r.body.error || `Not committed (${r.status}).`, true, r.body.output);
+  }
+}
+
+async function doPush(c) {
+  const r = await api(`/api/sessions/${encodeURIComponent(c.id)}/push`, { method: 'POST', body: JSON.stringify({ confirm: true }) });
+  if (!here(c)) return;
+  await loadChanges(c, true);
+  if (r.ok) setStatus(c, `Pushed to ${r.body.upstream}.`);
+  else setStatus(c, r.body.error || `Not pushed (${r.status}).`, true, r.body.output);
+}
+
+// ---------- One file's diff; tap a line to comment on it ----------
+function parseDiff(text) {
+  const out = [];
+  let o = 0, n = 0, hunk = false;
+  for (const raw of text.split('\n')) {
+    const m = raw.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+    if (m) { o = +m[1]; n = +m[2]; hunk = true; out.push({ kind: 'hunk', text: raw }); continue; }
+    if (raw.startsWith('diff --git ')) { hunk = false; continue; }
+    if (!hunk) continue; // file header lines
+    if (raw.startsWith('+')) out.push({ kind: 'add', n: n++, text: raw.slice(1) });
+    else if (raw.startsWith('-')) out.push({ kind: 'del', o: o++, text: raw.slice(1) });
+    else if (raw.startsWith(' ')) out.push({ kind: 'ctx', o: o++, n: n++, text: raw.slice(1) });
+    else if (raw.startsWith('\\')) out.push({ kind: 'meta', text: raw.slice(2) });
+  }
+  return out;
+}
+
+// What the agent gets: "In path:line — note" (a removed line says so).
+function commentText(path, l, note) {
+  return l.kind === 'del' ? `In ${path}:${l.o} (removed line) — ${note}` : `In ${path}:${l.n} — ${note}`;
+}
+
+async function loadDiff(c) {
+  const r = await api(`/api/sessions/${encodeURIComponent(c.id)}/changes/file?path=${encodeURIComponent(c.file)}`);
+  if (!here(c)) return;
+  if (r.status === 401 || r.status === 403) return boot();
+  const top = h('div', { class: 'figbar cbar' }, h('span', { class: 'cwhere', text: c.file }), r.ok ? h('span', { text: CH_WORD[r.body.status] || r.body.status }) : null);
+  if (!r.ok) { c.body.replaceChildren(top, h('p', { class: 'err cerr', role: 'alert', text: r.body.error || `Couldn't read the diff (${r.status}).` })); return; }
+  const d = r.body;
+  const kids = [top];
+  if (d.note) kids.push(h('p', { class: 'cnote', text: d.note }));
+  if (d.binary) { kids.push(h('p', { class: 'cnote', text: 'Binary file: no text to show.' })); c.body.replaceChildren(...kids); return; }
+  const lines = parseDiff(d.diff || '');
+  if (!lines.length) kids.push(h('p', { class: 'cnote', text: 'No text changes (only the file mode or a link changed).' }));
+  kids.push(h('p', { class: 'chint', text: 'Tap a line to send the agent a comment on it.' }));
+  const box = h('div', { class: 'diff', role: 'list', 'aria-label': `Changes in ${c.file}` });
+  for (const l of lines) {
+    if (l.kind === 'hunk' || l.kind === 'meta') { box.append(h('div', { class: `dl ${l.kind}`, role: 'listitem', text: l.text })); continue; }
+    const num = l.kind === 'del' ? l.o : l.n;
+    const sign = l.kind === 'add' ? '+' : l.kind === 'del' ? '−' : ' ';
+    const what = l.kind === 'add' ? 'added' : l.kind === 'del' ? 'removed' : '';
+    const btn = h('button', { class: `dl ${l.kind}`, type: 'button', 'aria-label': `Line ${num}${what ? `, ${what}` : ''}: ${l.text || 'blank'}. Comment` },
+      h('span', { class: 'ln', 'aria-hidden': 'true', text: String(num) }), h('span', { class: 'sg', 'aria-hidden': 'true', text: sign }),
+      h('span', { class: 'tx', 'aria-hidden': 'true', text: l.text }));
+    btn.addEventListener('click', () => commentForm(c, btn, l));
+    box.append(h('div', { role: 'listitem' }, btn));
+  }
+  kids.push(box);
+  c.body.replaceChildren(...kids);
+}
+
+function commentForm(c, btn, l) {
+  const item = btn.parentNode;
+  if (item.nextSibling && item.nextSibling.classList && item.nextSibling.classList.contains('ccomment')) { item.nextSibling.querySelector('textarea').focus(); return; }
+  const num = l.kind === 'del' ? l.o : l.n;
+  const id = `cc-${l.kind}-${num}`;
+  const ta = h('textarea', { id, class: 'field', rows: 2, placeholder: 'Your note for the agent' });
+  const status = h('p', { class: 'cstatus', role: 'status' });
+  const send = h('button', { class: 'btn', type: 'submit' }, 'Send to agent');
+  const cancel = h('button', { class: 'btn line', type: 'button', onclick: () => { form.remove(); btn.focus(); } }, 'Cancel');
+  let pend = null;
+  const form = h('form', {
+    class: 'ccomment', role: 'listitem',
+    onsubmit: async e => {
+      e.preventDefault();
+      const note = ta.value.trim();
+      if (!note) { status.className = 'cstatus err'; status.textContent = 'Write a note first.'; return; }
+      const text = commentText(c.file, l, note);
+      // The same text after a failure keeps its delivery id: the server never types it twice.
+      if (!pend || pend.text !== text) pend = { id: newId(), text };
+      send.disabled = true; status.className = 'cstatus'; status.textContent = 'Sending…';
+      const r = await api(`/api/sessions/${encodeURIComponent(c.id)}/send`, { method: 'POST', body: JSON.stringify({ text, deliveryId: pend.id }) },
+        'No connection. Tap Send again: it will not be sent twice.');
+      send.disabled = false;
+      if (r.ok) {
+        status.textContent = r.body.status === 'delivered' ? `Delivered ✓ ${clock(new Date())}` : 'Sent (not confirmed yet)';
+        ta.value = ''; pend = null;
+      } else { status.className = 'cstatus err'; status.textContent = r.body.error || `Not sent (${r.status})`; }
+    },
+  }, h('label', { for: id, text: `Comment on ${c.file}:${num}${l.kind === 'del' ? ' (removed line)' : ''}` }), ta, h('div', { class: 'cacts' }, cancel, send), status);
+  item.after(form);
+  ta.focus();
+}
+
+// ---------- Settings: this phone's "May commit and push" ----------
+function commitSetting(devices) {
+  const me = (devices || []).find(d => d.current);
+  if (!me) return null;
+  const err = h('p', { class: 'err', role: 'alert' });
+  const sw = h('button', { class: 'switch', type: 'button', role: 'switch', 'aria-checked': String(!!me.mayCommit), 'aria-labelledby': 'mc-t', 'aria-describedby': 'mc-d' });
+  sw.addEventListener('click', async () => {
+    const want = sw.getAttribute('aria-checked') !== 'true';
+    sw.disabled = true; err.textContent = '';
+    const r = await api('/api/device/permissions', { method: 'PUT', body: JSON.stringify({ mayCommit: want }) });
+    sw.disabled = false;
+    if (r.ok) sw.setAttribute('aria-checked', String(!!r.body.mayCommit));
+    else err.textContent = r.body.error || `Not changed (${r.status}).`;
+  });
+  return [h('div', { class: 'head' }, 'Changes'),
+    h('ul', { class: 'set' }, h('li', { class: 'push' },
+      h('span', { class: 'main' }, h('span', { class: 't', id: 'mc-t' }, 'May commit and push'),
+        h('span', { class: 'd', id: 'mc-d' }, 'This phone may commit an agent’s changes and push them to the upstream branch. Each asks you to confirm; git hooks still run.')),
+      sw, err))];
+}

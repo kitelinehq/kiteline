@@ -578,9 +578,9 @@ try {
     assert.equal($('.notif').textContent, "Push notificationsThis browser can't show notifications from Kiteline.");
     assert.equal($('.notif button'), null, 'no control where push cannot work');
     assert.doesNotMatch($('main').textContent, /Coming soon/);
-    assert.equal($$('input[type=checkbox], [role=switch]').length, 0, 'no switches');
+    assert.equal($$('.notif input[type=checkbox], .notif [role=switch]').length, 0, 'no notification switches');
     assert.equal($('.desk').textContent, '$ kl devices revoke <id>');
-    assert.deepEqual(texts('.head').map(t => t.replace(/\d+$/, '')), ['Devices', 'Notifications', 'Home screen', 'About']);
+    assert.deepEqual(texts('.head').map(t => t.replace(/\d+$/, '')), ['Devices', 'Changes', 'Notifications', 'Home screen', 'About']);
     assert.doesNotMatch($('main').textContent, /\[object|null|undefined/);
     w.__stub = async u => { const p = new URL(u).pathname; if (p === '/api/devices' || p === '/api/auth/logout') throw new TypeError('offline'); };
     await back('list');
@@ -712,7 +712,7 @@ try {
     $$('.notif button.btn.line').find(b => b.textContent === 'Turn off').click();
     await until(() => /When an agent finishesOff/.test(pushText()), 'finished off');
     assert.equal((await pushState()).finished, false);
-    assert.equal($$('[role=switch], input[type=checkbox]').length, 0, 'buttons, not switches');
+    assert.equal($$('.notif [role=switch], .notif input[type=checkbox]').length, 0, 'buttons, not switches');
     // A failing push service: the reason shows in place, and "On" says the last one failed.
     pushMock.status = 400;
     await sleep(5100); // one test per 5 s
@@ -1109,6 +1109,191 @@ try {
     await change({});
     assert.deepEqual(calls, ['GET /api/push', 'subscribe', 'PUT /api/push/subscription']);
     assert.match(fs.readFileSync(path.resolve(import.meta.dirname, '../sw.js'), 'utf8'), /const SHELL = 'kl-shell-v3';/);
+  });
+
+  // ---------- Changes view ----------
+  const DIFF = 'diff --git a/src/a.rs b/src/a.rs\nindex 1111111..2222222 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -10,3 +10,4 @@ fn main() {\n ctx\n-old line\n+new line\n+  more <b>x</b>\n\\ No newline at end of file\n';
+  const changesStub = (sum, calls) => async (u, opts) => {
+    const url = new URL(u), p = url.pathname;
+    const record = () => { calls.push({ p, body: opts.body ? JSON.parse(opts.body) : null, method: opts.method || 'GET' }); };
+    if (p === `/api/sessions/${ABC}/changes`) { record(); return json(sum()); }
+    if (p === `/api/sessions/${ABC}/changes/file`) {
+      record();
+      const f = url.searchParams.get('path');
+      if (f === 'img.png') return json({ path: f, status: 'modified', binary: true, diff: 'Binary files a/img.png and b/img.png differ\n' });
+      return json({ path: f, status: 'modified', binary: false, diff: DIFF, note: f === 'big.txt' ? 'Large diff: showing the first 3000 of 9000 lines. See the rest on the computer.' : undefined });
+    }
+    for (const k of ['send', 'commit', 'push']) if (p === `/api/sessions/${ABC}/${k}`) { record(); return calls.reply[k](JSON.parse(opts.body)); }
+  };
+  const FILES = [
+    { path: 'src/a.rs', status: 'modified', staged: false, unstaged: true, added: 2, removed: 1, binary: false },
+    { path: 'new.txt', status: 'untracked', staged: false, unstaged: true, added: 1, removed: 0, binary: false },
+    { path: 'img.png', status: 'modified', staged: false, unstaged: true, binary: true },
+  ];
+  const summary = (o = {}) => ({ repo: true, folder: 'app', branch: 'main', detached: false, initial: false, upstream: 'origin/main', ahead: 0, behind: 0, files: FILES, moreFiles: 0, mayCommit: false, ...o });
+
+  await step('changes tab: a folder not on this computer is said plainly; files with +/- counts; tap → diff with line numbers; comment on a line goes to the agent as "In path:line — note"', async () => {
+    const main = dom;
+    use(await open(`${BASE}/?s=${ABC}`));
+    await until(() => view() === 'detail' && $$('.log .msg').length, 'conversation');
+    assert.deepEqual(texts('.stabs .stab'), ['Conversation', 'Changes']);
+    assert.equal($('.stab[aria-current=page]').textContent, 'Conversation');
+    assert.equal($('.stabs').getAttribute('aria-label'), 'Session views');
+    $$('.stab')[1].click();
+    await until(() => view() === 'changes' && $('.cnote'), 'changes view');
+    assert.equal(w.location.search, `?s=${ABC}&changes`);
+    assert.equal($('#backlabel').textContent, 'Session');
+    assert.equal($('.stab[aria-current=page]').textContent, 'Changes');
+    assert.match($('.cnote').textContent, /isn't on this computer/, 'the real server: /work/app does not exist here');
+    assert.deepEqual(texts('h1'), [$('h1.otitle').textContent]);
+
+    const calls = []; calls.reply = {};
+    w.__stub = changesStub(() => summary({ ahead: 2, behind: 1 }), calls);
+    $$('.stab')[0].click();
+    await until(() => view() === 'detail', 'conversation tab');
+    assert.equal(w.location.search, `?s=${ABC}`);
+    $$('.stab')[1].click();
+    await until(() => $$('.cfiles li').length === 3, 'files');
+    assert.equal($('.cwhere').textContent, 'app · main → origin/main · 2 ahead · 1 behind');
+    assert.equal($('.head .n').textContent, '3');
+    assert.deepEqual($$('.cfiles li').map(li => [li.querySelector('.cst').textContent, li.querySelector('.cpath').textContent, li.querySelector('.cnum').textContent]),
+      [['M', 'src/a.rs', '+2−1'], ['U', 'new.txt', '+1−0'], ['M', 'img.png', 'binary']]);
+    assert.equal($('.cnum').getAttribute('aria-label'), '2 added, 1 removed');
+    assert.equal($('.cst').getAttribute('aria-label'), 'modified');
+    assert.equal($$('.cpick').length, 0, 'no file choice without the permission');
+    assert.equal($('#cmsg'), null, 'no commit box without the permission');
+    assert.match($('main').textContent, /turn on “May commit and push” in Settings/);
+
+    $$('.cfile')[0].click();
+    await until(() => $$('.diff button.dl').length === 4, 'diff lines');
+    assert.equal(w.location.search, `?s=${ABC}&changes&file=src%2Fa.rs`);
+    assert.equal($('#backlabel').textContent, 'Changes');
+    assert.equal($('.cwhere').textContent, 'src/a.rs');
+    assert.deepEqual($$('.diff button.dl').map(b => [b.className, b.querySelector('.ln').textContent, b.querySelector('.sg').textContent, b.querySelector('.tx').textContent]),
+      [['dl ctx', '10', ' ', 'ctx'], ['dl del', '11', '−', 'old line'], ['dl add', '11', '+', 'new line'], ['dl add', '12', '+', '  more <b>x</b>']]);
+    assert.equal($('.diff b'), null, 'diff text is never HTML');
+    assert.equal($('.dl.hunk').textContent, '@@ -10,3 +10,4 @@ fn main() {');
+    assert.equal($('.dl.meta').textContent, 'No newline at end of file');
+    assert.equal($$('.diff button.dl')[2].getAttribute('aria-label'), 'Line 11, added: new line. Comment');
+    assert.match($('.chint').textContent, /Tap a line/);
+
+    // Comment on an added line → the normal send path, formatted for the agent.
+    calls.reply.send = () => json({ status: 'delivered', via: 'tmux' });
+    $$('.diff button.dl')[2].click();
+    const form = await until(() => $('.ccomment'), 'comment form');
+    assert.equal(form.previousSibling.querySelector('button').textContent.includes('new line'), true, 'right under the line');
+    assert.equal(form.querySelector('label').textContent, 'Comment on src/a.rs:11');
+    assert.equal(doc.activeElement, form.querySelector('textarea'));
+    submit(form);
+    assert.equal(form.querySelector('.cstatus').textContent, 'Write a note first.');
+    form.querySelector('textarea').value = 'rename this to total';
+    submit(form);
+    await until(() => /Delivered ✓/.test(form.querySelector('.cstatus').textContent), 'delivered');
+    const sent = calls.filter(c => c.p.endsWith('/send'));
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].body.text, 'In src/a.rs:11 — rename this to total');
+    assert.match(sent[0].body.deliveryId, /^[\w-]{8,64}$/);
+    assert.equal(form.querySelector('textarea').value, '', 'note cleared once sent');
+
+    // A refusal (someone typing at the desk) shows in place; the same note again keeps its delivery id.
+    calls.reply.send = () => json({ error: 'Something is already in the agent’s input at the computer (“wip”). Not typing over it.', code: 'desk_typing' }, 409);
+    form.querySelector('button.line').click();
+    assert.equal($('.ccomment'), null, 'Cancel closes the form');
+    $$('.diff button.dl')[1].click();
+    const f2 = await until(() => $('.ccomment'), 'second form');
+    assert.equal(f2.querySelector('label').textContent, 'Comment on src/a.rs:11 (removed line)');
+    f2.querySelector('textarea').value = 'why remove this?';
+    submit(f2);
+    await until(() => /Not typing over it/.test(f2.querySelector('.cstatus').textContent), 'refusal shown');
+    assert.ok(f2.querySelector('.cstatus').classList.contains('err'));
+    submit(f2);
+    await until(() => calls.filter(c => c.p.endsWith('/send')).length === 3, 'retry');
+    const [, a, b] = calls.filter(c => c.p.endsWith('/send')).map(c => c.body);
+    assert.equal(a.text, 'In src/a.rs:11 (removed line) — why remove this?');
+    assert.equal(a.deliveryId, b.deliveryId, 'never typed twice');
+
+    await back('changes');
+    await until(() => $$('.cfiles li').length === 3, 'files again');
+    assert.equal(w.location.search, `?s=${ABC}&changes`);
+    $$('.cfile')[2].click();
+    await until(() => /Binary file/.test($('main').textContent), 'binary file');
+    assert.equal($('.diff'), null);
+    w.history.back();
+    await until(() => $$('.cfiles li').length === 3, 'files again');
+    w.history.replaceState(null, '', `/?s=${ABC}&changes&file=big.txt`);
+    $('#back').click(); // no history state: back to the conversation
+    await until(() => view() === 'detail' && $$('.log .msg').length, 'conversation');
+    w.__stub = null;
+    dom.window.close();
+    use(main);
+  });
+
+  await step('commit and push: Settings switch (this phone only), files to include, confirm step, hook output on failure, then commit and push', async () => {
+    const main = dom;
+    use(await open(`${BASE}/?settings`));
+    const sw = await until(() => $('[role=switch]'), 'switch');
+    assert.equal(sw.getAttribute('aria-checked'), 'false', 'off by default');
+    assert.equal(doc.getElementById(sw.getAttribute('aria-labelledby')).textContent, 'May commit and push');
+    assert.match(doc.getElementById(sw.getAttribute('aria-describedby')).textContent, /confirm; git hooks still run/);
+    sw.click();
+    await until(() => sw.getAttribute('aria-checked') === 'true', 'switched on');
+    const devs = (await (await w.fetch('/api/devices')).json()).devices;
+    assert.equal(devs.find(d => d.current).mayCommit, true, 'stored on the server');
+    assert.match(execFileSync(KL, ['devices'], { env }).toString(), /may commit and push/);
+    dom.window.close();
+
+    const calls = []; calls.reply = {};
+    let sum = summary({ mayCommit: true, ahead: 1 });
+    use(await open(`${BASE}/?s=${ABC}&changes`, { stub: changesStub(() => sum, calls) }));
+    await until(() => $$('.cpick').length === 3, 'checkboxes');
+    assert.ok($$('.cpick').every(c => c.checked), 'all files chosen at first');
+    assert.equal($('.cpick').getAttribute('aria-label'), 'Include src/a.rs in the commit');
+    const commitBtn = () => $$('.cform .btn').find(b => /^Commit \d/.test(b.textContent));
+    assert.equal(commitBtn().textContent, 'Commit 3 files');
+    const pick = $$('.cpick')[2]; pick.checked = false; pick.dispatchEvent(new w.Event('change'));
+    assert.equal(commitBtn().textContent, 'Commit 2 files');
+    commitBtn().click();
+    assert.equal($('.cstatus .err').textContent, 'Write a commit message first.');
+    assert.equal($('.cconfirm'), null);
+    $('#cmsg').value = 'Fix the total'; $('#cmsg').dispatchEvent(new w.Event('input'));
+    commitBtn().click();
+    assert.equal($('.cconfirm p').textContent, 'Commit 2 files to main? Hooks run on the computer.');
+    assert.equal(doc.activeElement.textContent, 'Commit', 'focus on the confirm button');
+    $$('.cconfirm button').find(b => b.textContent === 'Cancel').click();
+    assert.equal($('.cconfirm'), null);
+    assert.equal(calls.filter(c => c.p.endsWith('/commit')).length, 0, 'nothing sent before confirming');
+
+    calls.reply.commit = () => json({ error: 'The commit did not go through (a hook may have stopped it).', code: 'commit_failed', output: 'pre-commit: lint failed in src/a.rs\n' }, 422);
+    commitBtn().click();
+    $$('.cconfirm button').find(b => b.textContent === 'Commit').click();
+    await until(() => $('.cout'), 'hook output');
+    assert.equal($('.cout').textContent, 'pre-commit: lint failed in src/a.rs\n');
+    assert.match($('.cstatus .err').textContent, /did not go through/);
+    const c1 = calls.find(c => c.p.endsWith('/commit')).body;
+    assert.deepEqual(c1, { message: 'Fix the total', paths: ['src/a.rs', 'new.txt'], confirm: true });
+    assert.equal($('#cmsg').value, 'Fix the total', 'the message stays after a failure');
+    assert.equal($$('.cpick')[2].checked, false, 'and so does the choice');
+
+    calls.reply.commit = () => { sum = summary({ mayCommit: true, ahead: 2, files: [FILES[2]] }); return json({ ok: true, commit: 'abc1234', subject: 'Fix the total', output: '' }); };
+    commitBtn().click();
+    $$('.cconfirm button').find(b => b.textContent === 'Commit').click();
+    await until(() => /Committed abc1234/.test($('.cstatus')?.textContent || ''), 'committed');
+    assert.equal($('.cstatus').textContent, 'Committed abc1234 “Fix the total”.');
+    assert.equal($$('.cfiles li').length, 1);
+    assert.equal($('#cmsg').value, '');
+
+    calls.reply.push = () => { sum = summary({ mayCommit: true, ahead: 0, files: [FILES[2]] }); return json({ ok: true, branch: 'main', upstream: 'origin/main', output: '' }); };
+    $$('.cform .btn').find(b => b.textContent === 'Push to origin/main').click();
+    assert.equal($('.cconfirm p').textContent, 'Push 2 commits on main to origin/main?');
+    $$('.cconfirm button').find(b => b.textContent === 'Push').click();
+    await until(() => /Pushed to origin\/main/.test($('.cstatus')?.textContent || ''), 'pushed');
+    assert.deepEqual(calls.find(c => c.p.endsWith('/push')).body, { confirm: true });
+    assert.equal($$('.cform .btn').find(b => /^Push/.test(b.textContent)), undefined, 'nothing left to push');
+    w.__stub = null;
+    const off = await w.fetch('/api/device/permissions', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mayCommit: false }) });
+    assert.equal(off.status, 200);
+    dom.window.close();
+    use(main);
   });
 
   await step('no script errors in the app', async () => {
