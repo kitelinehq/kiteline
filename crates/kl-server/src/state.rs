@@ -41,6 +41,8 @@ pub struct App {
     pub codex: crate::codex::Codex,
     /// Web Push keys, presence and delivery results. Sending runs only in `serve` (`push::run`).
     pub push: crate::push::Push,
+    /// Host names requests may carry (DNS-rebinding defence); `serve` adds the Tailscale/tunnel names.
+    pub hosts: crate::security::Hosts,
 }
 
 pub fn version_of<T: serde::Serialize>(value: &T) -> String {
@@ -58,6 +60,7 @@ impl App {
         Arc::new(App {
             auth: Mutex::new(AuthState::new(&paths)),
             push: crate::push::Push::new(&paths, &config),
+            hosts: crate::security::Hosts::new(&crate::hostname(), &config.allowed_hosts),
             discovery: Mutex::new(discovery),
             paths,
             config,

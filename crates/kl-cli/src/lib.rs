@@ -309,10 +309,11 @@ fn serve(port: Option<u16>, lan: bool, tunnel: bool, tailscale: bool, tailscale_
             // In the background, so the local listener starts at once even while Tailscale is still starting.
             // A pairing code is printed only for a person watching (flag given or a terminal): a background
             // service logs just the address; `kl pair` makes a code on demand.
-            let (paths, port, rt) = (paths.clone(), config.port, runtime.clone());
+            let (paths, port, rt, app) = (paths.clone(), config.port, runtime.clone(), app.clone());
             let show_code = tailscale_flag || std::io::stdout().is_terminal();
             tokio::task::spawn_blocking(move || match tailscale_setup(port, tailscale_name_ok) {
                 Ok(url) => {
+                    app.hosts.allow(&url);
                     let mut rt = client::Runtime::read(&paths).unwrap_or(rt);
                     rt.tailscale_url = Some(url.clone());
                     let _ = rt.write(&paths);
@@ -325,10 +326,19 @@ fn serve(port: Option<u16>, lan: bool, tunnel: bool, tailscale: bool, tailscale_
                 }
                 Err(e) => tracing::error!("tailscale: {e:#}"),
             });
+        } else {
+            // Tailscale Serve set up earlier (or by hand) still forwards its ts.net name here: accept it.
+            let (port, app) = (config.port, app.clone());
+            tokio::task::spawn_blocking(move || {
+                if let Some(url) = tailscale_active_url(port) {
+                    app.hosts.allow(&url);
+                }
+            });
         }
         let _tunnel = if tunnel {
             match tunnel::start(config.port).await {
                 Ok(t) => {
+                    app.hosts.allow(&t.url);
                     let mut r = runtime.clone();
                     r.tunnel_url = Some(t.url.clone());
                     r.write(&paths)?;

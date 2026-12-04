@@ -18,7 +18,7 @@ use tokio_stream::{Stream, StreamExt};
 
 use crate::auth::{Device, DeviceStatus, SignIn, COOKIE, SESSION_DAYS};
 use crate::hooks::Decision;
-use crate::security::{client_ip, is_https, peer_of, Https};
+use crate::security::{client_ip, is_https, peer_of, Https, Proxied};
 use crate::state::{version_of, App};
 
 pub type AppState = Arc<App>;
@@ -46,7 +46,7 @@ impl FromRequestParts<AppState> for Authed {
     type Rejection = Response;
     async fn from_request_parts(parts: &mut Parts, app: &AppState) -> Result<Self, Self::Rejection> {
         let peer = peer_of(parts.extensions.get::<ConnectInfo<SocketAddr>>());
-        let ip = client_ip(&peer, &parts.headers);
+        let ip = client_ip(&peer, &parts.headers, parts.extensions.get::<Proxied>().copied().unwrap_or_default());
         let cookie = cookie_value(&parts.headers).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "sign in first"))?;
         let device = app.auth.lock().unwrap().device(&cookie, &ip).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "sign in first"))?;
         if device.status != DeviceStatus::Approved {
@@ -60,8 +60,13 @@ pub async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "version": kl_core::VERSION }))
 }
 
-pub async fn auth_status(State(app): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Json<Value> {
-    let ip = client_ip(&peer, &headers);
+pub async fn auth_status(
+    State(app): State<AppState>,
+    proxied: Option<Extension<Proxied>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    let ip = client_ip(&peer, &headers, proxied.map(|e| e.0).unwrap_or_default());
     let mut auth = app.auth.lock().unwrap();
     let device = cookie_value(&headers).and_then(|c| auth.device(&c, &ip));
     Json(json!({
@@ -85,11 +90,12 @@ pub struct SignInBody {
 pub async fn sign_in(
     State(app): State<AppState>,
     Extension(https): Extension<Https>,
+    proxied: Option<Extension<Proxied>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<SignInBody>,
 ) -> Response {
-    let ip = client_ip(&peer, &headers);
+    let ip = client_ip(&peer, &headers, proxied.map(|e| e.0).unwrap_or_default());
     if body.password.len() > 1024 {
         return err(StatusCode::BAD_REQUEST, "password too long");
     }
@@ -150,10 +156,11 @@ fn device_name(headers: &HeaderMap) -> String {
 pub async fn sign_out(
     State(app): State<AppState>,
     Extension(https): Extension<Https>,
+    proxied: Option<Extension<Proxied>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let ip = client_ip(&peer, &headers);
+    let ip = client_ip(&peer, &headers, proxied.map(|e| e.0).unwrap_or_default());
     let mut auth = app.auth.lock().unwrap();
     if let Some(d) = cookie_value(&headers).and_then(|c| auth.device(&c, &ip)) {
         auth.sign_out(&d.id); // the push subscription lives on the device record and goes with it

@@ -34,7 +34,7 @@ fn env() -> Env {
         json!({"type":"assistant","sessionId":"abc","timestamp":"2026-11-05T10:00:05Z","message":{"role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"All **green** now."}]}}),
     ];
     fs::write(project.join("abc.jsonl"), rows.iter().map(|r| r.to_string() + "\n").collect::<String>()).unwrap();
-    let config = Config { history_days: 0, ..Config::default() };
+    let config = Config { history_days: 0, allowed_hosts: vec!["kl.test".into()], ..Config::default() };
     let mut app = App::new(paths.clone(), config);
     {
         let a = Arc::get_mut(&mut app).unwrap();
@@ -45,8 +45,11 @@ fn env() -> Env {
     Env { _dir: dir, files: AuthFiles::new(&paths), app, home }
 }
 
+/// The router a request from `peer` reaches: only loopback can reach the plain-HTTP listener; everything
+/// else arrives on the LAN HTTPS one.
 fn svc(app: &Arc<App>, peer: &str) -> Router {
-    router(app.clone(), false).layer(MockConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+    let peer = peer.parse::<SocketAddr>().unwrap();
+    router(app.clone(), !peer.ip().is_loopback()).layer(MockConnectInfo(peer))
 }
 
 async fn call(r: &Router, req: Request<Body>) -> (StatusCode, axum::http::HeaderMap, Value) {
@@ -181,7 +184,8 @@ async fn pair_code_alone_refused_when_disabled() {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::with(dir.path().join("data"), dir.path());
     paths.ensure().unwrap();
-    let mut app = App::new(paths.clone(), Config { pair_without_password: false, ..Config::default() });
+    let mut app =
+        App::new(paths.clone(), Config { pair_without_password: false, allowed_hosts: vec!["kl.test".into()], ..Config::default() });
     Arc::get_mut(&mut app).unwrap().probe_processes = false;
     let files = AuthFiles::new(&paths);
     files.set_password("correct horse").unwrap();
@@ -345,20 +349,50 @@ async fn rate_limit_kicks_in() {
     assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
 }
 
+/// A local process can't dodge the per-IP limit by inventing X-Forwarded-For: forwarded addresses count
+/// only through a recognised proxy name (Tailscale, the tunnel, `allowed_hosts`).
+#[tokio::test]
+async fn forged_forwarded_for_does_not_dodge_the_rate_limit() {
+    let e = env();
+    e.files.set_password("correct horse").unwrap();
+    let r = svc(&e.app, "127.0.0.1:5000");
+    let attempt = |i: usize, host: &str| {
+        let mut req = post("/api/auth", json!({"password":"wrong horse"}));
+        let h = req.headers_mut();
+        h.insert(header::HOST, host.parse().unwrap());
+        let origin = if host == "kl.test" { "https://kl.test".to_string() } else { format!("http://{host}") };
+        h.insert(header::ORIGIN, origin.parse().unwrap());
+        h.insert("x-forwarded-for", format!("198.51.100.{i}").parse().unwrap());
+        if host == "kl.test" {
+            h.insert("x-forwarded-proto", "https".parse().unwrap());
+        }
+        req
+    };
+    let mut last = StatusCode::OK;
+    for i in 0..9 {
+        last = call(&r, attempt(i, "127.0.0.1:4390")).await.0;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS, "keyed by the socket address, not the forged header");
+    // Through a recognised proxy name each forwarded address has its own budget.
+    let (s, _, _) = call(&r, attempt(50, "kl.test")).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
 #[tokio::test]
 async fn proxy_that_rewrites_host_is_accepted_only_from_loopback() {
     let e = env();
-    let mk = || {
+    let mk = |host: &str| {
         let mut req = post("/api/auth", json!({"password":"x"}));
         let h = req.headers_mut();
-        h.insert(header::HOST, "127.0.0.1:4390".parse().unwrap());
+        h.insert(header::HOST, host.parse().unwrap());
         h.insert(header::ORIGIN, "https://box.tailnet.ts.net".parse().unwrap());
         h.insert("x-forwarded-host", "box.tailnet.ts.net".parse().unwrap());
+        h.insert("x-forwarded-proto", "https".parse().unwrap());
         req
     };
-    let (s, _, _) = call(&svc(&e.app, "127.0.0.1:5000"), mk()).await;
+    let (s, _, _) = call(&svc(&e.app, "127.0.0.1:5000"), mk("127.0.0.1:4390")).await;
     assert_ne!(s, StatusCode::FORBIDDEN, "local proxy with X-Forwarded-Host passes the origin check");
-    let (s, _, _) = call(&svc(&e.app, "203.0.113.1:5000"), mk()).await;
+    let (s, _, _) = call(&svc(&e.app, "203.0.113.1:5000"), mk("127.0.0.1:4391")).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "X-Forwarded-Host from the network is ignored");
 }
 

@@ -34,6 +34,10 @@ pub struct Config {
     /// Extra Web Push service hosts the server may POST to, besides the built-in browser push services
     /// (matched on a dot boundary, like the built-in ones).
     pub push_extra_hosts: Vec<String>,
+    /// Extra host names the phone app may be opened on, for a reverse proxy of your own (requests for
+    /// any other name are refused: DNS-rebinding defence). Tailscale Serve and quick-tunnel names
+    /// are added automatically.
+    pub allowed_hosts: Vec<String>,
 }
 
 impl Default for Config {
@@ -49,6 +53,7 @@ impl Default for Config {
             codex_server: true,
             tailscale: false,
             push_extra_hosts: Vec::new(),
+            allowed_hosts: Vec::new(),
         }
     }
 }

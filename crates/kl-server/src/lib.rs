@@ -51,8 +51,10 @@ pub fn router(app: Arc<App>, https: bool) -> Router {
         .merge(api)
         .route("/", get(web::index))
         .route("/{*path}", get(web::asset))
-        .layer(Extension(security::Https(https)))
         .layer(middleware::from_fn(security::same_origin))
+        .layer(middleware::from_fn_with_state(app.clone(), security::allowed_host))
+        // Outside both checks, so they see which listener this is.
+        .layer(Extension(security::Https(https)))
         .layer(middleware::from_fn(security::harden))
         .layer(CompressionLayer::new().br(true).gzip(true))
         .with_state(app)
