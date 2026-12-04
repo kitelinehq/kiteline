@@ -66,6 +66,12 @@ also check the upload: it leaves a DRAFT release named `<tag>-draft.<run id>` (d
 public). Delete it afterwards: `gh release delete <name> --yes` (never publish it).
 Once `release.yml` is on the default branch, Actions > Release > Run workflow does the same.
 
+Apple silicon jobs (the `aarch64-apple-darwin` build and `tests / homebrew (macos-15)`) need a `macos-15`
+arm64 runner. When GitHub assigns none, they wait and are cancelled with "The job was not acquired by Runner"
+after about 15 minutes, and nothing is published. For a dry run, that archive can be cross-built on the Intel
+runner by adding `[dist.github-custom-runners]` with `aarch64-apple-darwin = "macos-15-intel"` to
+`dist-workspace.toml` (release.yml does not change); the Apple silicon Homebrew job still needs the arm64 runner.
+
 To re-run only the install tests on an earlier run's artifacts (no rebuild): Actions > ci > Run workflow with
 **package_tests_run_id** = that run's ID (artifacts are kept 90 days).
 
