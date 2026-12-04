@@ -208,7 +208,9 @@ pub fn install(paths: &Paths, config: &Config, dry: bool) -> anyhow::Result<()> 
             run(dry, "systemctl", &["--user", "daemon-reload"])?,
             "systemctl --user daemon-reload failed (is systemd running?)"
         );
-        anyhow::ensure!(run(dry, "systemctl", &["--user", "enable", "--now", UNIT])?, "systemctl --user enable failed");
+        anyhow::ensure!(run(dry, "systemctl", &["--user", "enable", UNIT])?, "systemctl --user enable failed");
+        // `restart`, not `enable --now`: on an upgrade the old process is still running and `--now` would leave it.
+        anyhow::ensure!(run(dry, "systemctl", &["--user", "restart", UNIT])?, "systemctl --user restart failed");
         if linger_enabled() == Some(false) {
             let user = username();
             println!(
