@@ -137,6 +137,7 @@ pub async fn sign_in(
         }
         Ok(SignIn::NoPassword) => err(StatusCode::CONFLICT, "no password yet: run `kl setup` on the computer"),
         Ok(SignIn::RateLimited) => err(StatusCode::TOO_MANY_REQUESTS, "too many attempts, wait a minute"),
+        Ok(SignIn::Unavailable) => err(StatusCode::SERVICE_UNAVAILABLE, "couldn't save this device on the computer; try again"),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "sign-in failed"),
     }
 }

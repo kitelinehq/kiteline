@@ -175,9 +175,10 @@ pub async fn permissions(State(app): State<AppState>, Authed(me): Authed, Json(b
         )
             .into_response();
     }
-    let ok = app.auth.lock().unwrap().update_device(&me.id, |d| d.may_commit = false);
-    if !ok {
-        return err(StatusCode::UNAUTHORIZED, "sign in first");
+    match app.auth.lock().unwrap().try_update_device(&me.id, |d| d.may_commit = false) {
+        Ok(true) => {}
+        Ok(false) => return err(StatusCode::UNAUTHORIZED, "sign in first"),
+        Err(_) => return err(StatusCode::SERVICE_UNAVAILABLE, "couldn't save the setting on the computer; try again"),
     }
     tracing::info!(device = %me.id, "commit and push turned off from the phone");
     Json(json!({ "mayCommit": false })).into_response()

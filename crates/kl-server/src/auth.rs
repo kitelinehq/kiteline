@@ -240,8 +240,23 @@ impl AuthFiles {
 
     /// Allow or stop commit and push from the Changes view (id or unique id prefix). Allowing is done only
     /// here, on the computer; a phone can only turn it off for itself.
+    ///
+    /// `id`: the full id (`kl devices` lists it) or a prefix of at least 4 characters matching one device, which must
+    /// be approved to be allowed.
     pub fn set_may_commit(&self, id: &str, on: bool) -> anyhow::Result<Device> {
-        self.update_one(id, |d| d.may_commit = on)
+        let id = id.trim();
+        anyhow::ensure!(id.chars().count() >= 4, "give the device's id (`kl devices` lists them), at least 4 characters");
+        // Checked under the devices lock, on the file as it is now.
+        let mut pending = false;
+        let d = self.update_one(id, |d| {
+            if on && d.status != DeviceStatus::Approved {
+                pending = true;
+            } else {
+                d.may_commit = on;
+            }
+        })?;
+        anyhow::ensure!(!pending, "device {} is not approved yet: kl devices approve {}", d.id, d.id);
+        Ok(d)
     }
 
     /// Change the one device whose id starts with `id`. Returns it as changed.
@@ -300,6 +315,8 @@ pub enum SignIn {
     BadPairCode,
     NoPassword,
     RateLimited,
+    /// The device could not be saved (devices file locked or unreadable).
+    Unavailable,
 }
 
 impl AuthState {
@@ -323,19 +340,12 @@ impl AuthState {
         }
     }
 
-    /// Change the devices: lock, re-read the file (whatever the cache says), apply, write if changed.
-    pub fn mutate<R>(&mut self, f: impl FnOnce(&mut Vec<Device>) -> R) -> R {
-        let lock = DevicesLock::take(&self.files.devices_lock);
-        if let Err(e) = &lock {
-            tracing::error!("devices lock: {e:#}");
-        }
-        let mut file = match store::read_json::<DevicesFile>(&self.files.devices) {
-            Ok(f) => f,
-            Err(e) => {
-                tracing::error!("reading devices: {e:#}");
-                self.devices.1.clone()
-            }
-        };
+    /// Change the devices: lock, re-read the file (whatever the cache says), apply, write if changed. Without the
+    /// lock or a readable file nothing is applied or written: writing from the cache could undo a change made on
+    /// the computer meanwhile (a revoked device, a withdrawn permission).
+    pub fn mutate<R>(&mut self, f: impl FnOnce(&mut Vec<Device>) -> R) -> anyhow::Result<R> {
+        let lock = DevicesLock::take(&self.files.devices_lock).inspect_err(|e| tracing::error!("devices lock: {e:#}"))?;
+        let mut file = store::read_json::<DevicesFile>(&self.files.devices).inspect_err(|e| tracing::error!("reading devices: {e:#}"))?;
         let before = file.devices.clone();
         let r = f(&mut file.devices);
         if file.devices != before {
@@ -345,7 +355,7 @@ impl AuthState {
         }
         self.devices = (stamp(&self.files.devices), file);
         drop(lock);
-        r
+        Ok(r)
     }
 
     pub fn password_set(&mut self) -> bool {
@@ -396,7 +406,9 @@ impl AuthState {
             push_gone: Vec::new(),
             may_commit: false,
         };
-        self.mutate(|ds| ds.push(device));
+        if self.mutate(|ds| ds.push(device)).is_err() {
+            return SignIn::Unavailable;
+        }
         let cookie = format!("{id}.{secret}");
         if approved {
             SignIn::Approved(cookie)
@@ -422,16 +434,19 @@ impl AuthState {
         }
         // Written on a fresh read under the lock: a device revoked meanwhile stays revoked (and is refused).
         let id = id.to_string();
+        let cached = d.clone();
+        // Not saved (lock or read error): still signed in, last seen is updated another time.
         self.mutate(|ds| {
             let d = ds.iter_mut().find(|d| d.id == id)?;
             d.last_seen_at = now;
             d.last_ip = ip.to_string();
             Some(d.clone())
         })
+        .unwrap_or(Some(cached))
     }
 
     pub fn sign_out(&mut self, id: &str) {
-        self.mutate(|ds| ds.retain(|d| d.id != id));
+        let _ = self.mutate(|ds| ds.retain(|d| d.id != id));
     }
 
     pub fn devices(&mut self) -> Vec<Device> {
@@ -439,8 +454,13 @@ impl AuthState {
         self.devices.1.devices.clone()
     }
 
-    /// Change one device and save. False when there is no such device (revoked meanwhile).
+    /// Change one device and save. False when there is no such device (revoked meanwhile) or it could not be saved.
     pub fn update_device(&mut self, id: &str, f: impl FnOnce(&mut Device)) -> bool {
+        self.try_update_device(id, f).unwrap_or(false)
+    }
+
+    /// [`update_device`](Self::update_device), telling "not saved" (`Err`) apart from "no such device".
+    pub fn try_update_device(&mut self, id: &str, f: impl FnOnce(&mut Device)) -> anyhow::Result<bool> {
         self.mutate(|ds| ds.iter_mut().find(|d| d.id == id).map(f).is_some())
     }
 
@@ -565,5 +585,46 @@ mod tests {
         assert!(!on_disk.contains(secret));
         let settings = fs::read_to_string(t.path().join("d/settings.json")).unwrap();
         assert!(!settings.contains("correct horse"));
+    }
+
+    #[test]
+    fn allow_commit_needs_a_real_id_and_an_approved_device() {
+        let (_t, mut st) = setup();
+        st.files.set_password("correct horse").unwrap();
+        let SignIn::Pending(pending) = st.sign_in("correct horse", None, "pending", "1.1.1.1") else { panic!() };
+        let code = st.files.new_pair_code().unwrap();
+        let SignIn::Approved(ok) = st.sign_in("correct horse", Some(&code), "phone", "1.1.1.1") else { panic!() };
+        let (pending, ok) = (pending.split('.').next().unwrap().to_string(), ok.split('.').next().unwrap().to_string());
+        for id in ["", "  ", "abc", &ok[..3]] {
+            let e = st.files.set_may_commit(id, true).unwrap_err().to_string();
+            assert!(e.contains("at least 4 characters"), "{id:?}: {e}");
+        }
+        assert!(st.files.set_may_commit("zzzz-no-such", true).unwrap_err().to_string().contains("no device"));
+        let e = st.files.set_may_commit(&pending, true).unwrap_err().to_string();
+        assert!(e.contains("not approved yet"), "{e}");
+        assert!(!st.files.devices().unwrap().iter().any(|d| d.may_commit), "nothing changed");
+        assert!(st.files.set_may_commit(&ok[..6], true).unwrap().may_commit);
+        assert!(!st.files.set_may_commit(&ok, false).unwrap().may_commit);
+        // Turning it off needs no approval.
+        assert!(!st.files.set_may_commit(&pending, false).unwrap().may_commit);
+    }
+
+    #[test]
+    fn an_unreadable_devices_file_is_never_overwritten_from_the_cache() {
+        let (_t, mut st) = setup();
+        st.files.set_password("correct horse").unwrap();
+        let code = st.files.new_pair_code().unwrap();
+        let SignIn::Approved(c) = st.sign_in("correct horse", Some(&code), "phone", "1.1.1.1") else { panic!() };
+        let id = c.split('.').next().unwrap().to_string();
+        assert!(st.update_device(&id, |d| d.may_commit = true));
+        // The cache now says may_commit; the file goes bad (a half-edited file, say).
+        std::fs::write(&st.files.devices, b"{ not json").unwrap();
+        assert!(st.try_update_device(&id, |d| d.last_ip = "2.2.2.2".into()).is_err());
+        assert!(!st.update_device(&id, |d| d.last_ip = "2.2.2.2".into()));
+        st.sign_out(&id);
+        assert_eq!(std::fs::read(&st.files.devices).unwrap(), b"{ not json", "nothing written from the cache");
+        let code = st.files.new_pair_code().unwrap();
+        assert_eq!(st.sign_in("correct horse", Some(&code), "phone2", "1.1.1.1"), SignIn::Unavailable);
+        assert_eq!(std::fs::read(&st.files.devices).unwrap(), b"{ not json");
     }
 }
