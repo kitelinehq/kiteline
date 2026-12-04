@@ -7,8 +7,11 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputLine {
     Empty,
-    /// Someone typed this at the computer (or a menu is showing): do not paste over it.
+    /// Someone typed this at the computer: do not paste over it.
     Text(String),
+    /// A numbered selection menu (`❯ 1. Yes` / `  2. No`), e.g. "Do you trust this folder?": the person
+    /// has to answer it first.
+    Menu,
     /// No prompt found (agent starting, full-screen view…).
     Unknown,
 }
@@ -91,11 +94,30 @@ pub fn input_line(screen: &str) -> InputLine {
         typed.push_str(if n > 0 { text.trim() } else { text.trim_end() });
     }
     let typed = typed.trim().to_string();
+    if is_menu(&lines, at, &typed) {
+        return InputLine::Menu;
+    }
     if typed.is_empty() || (styled && dim_only) || (!styled && looks_like_placeholder(&typed)) {
         InputLine::Empty
     } else {
         InputLine::Text(typed)
     }
+}
+
+/// `1. ` … `9. ` at the start of a line.
+fn numbered(t: &str) -> bool {
+    let b = t.trim_start().as_bytes();
+    b.len() > 3 && b[0].is_ascii_digit() && b[0] != b'0' && b[1] == b'.' && b[2] == b' '
+}
+
+/// The prompt line is a numbered option and another numbered option sits right above or below it.
+fn is_menu(lines: &[&str], at: usize, typed: &str) -> bool {
+    if !numbered(typed) {
+        return false;
+    }
+    let plain = |i: usize| visible(lines[i]).into_iter().map(|(c, _)| if c == '\u{a0}' { ' ' } else { c }).collect::<String>();
+    let near = at.saturating_sub(8)..(at + 9).min(lines.len());
+    near.filter(|&i| i != at).any(|i| numbered(plain(i).trim_start_matches(|c: char| c.is_whitespace() || c == '│')))
 }
 
 fn looks_like_placeholder(t: &str) -> bool {
@@ -137,9 +159,17 @@ mod tests {
     }
 
     #[test]
-    fn menus_count_as_text_so_we_never_paste_into_them() {
+    fn numbered_menus_are_menus_never_desk_typing() {
         let s = " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n";
-        assert!(matches!(input_line(s), InputLine::Text(t) if t.starts_with("1. Yes")));
+        assert_eq!(input_line(s), InputLine::Menu);
+        // Claude Code's folder-trust screen, cursor on the second option, styled capture.
+        let trust = " Do you trust the files in this folder?\n\n   1. Yes, proceed\n \x1b[36m❯\u{a0}2. No, exit\x1b[0m\n\n Enter to confirm · Esc to exit\n";
+        assert_eq!(input_line(trust), InputLine::Menu);
+        // Codex's prompt character.
+        assert_eq!(input_line("\n› 1. Yes, allow Codex to work in this folder\n  2. No, quit\n"), InputLine::Menu);
+        // A lone numbered line typed at the desk is still text, not a menu.
+        assert_eq!(input_line("\n❯\u{a0}1. fix the bug\n"), InputLine::Text("1. fix the bug".into()));
+        assert_eq!(input_line("\n❯\u{a0}2024. a year\n  2. x\n"), InputLine::Text("2024. a year\n2. x".into()));
     }
 
     #[test]

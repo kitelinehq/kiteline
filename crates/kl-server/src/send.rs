@@ -5,7 +5,7 @@
 //! 2. One delivery per session at a time.
 //! 3. Same process `(pid, start)`, still in the foreground of its tty.
 //! 4. A terminal adapter exists (tmux, Terminal.app, iTerm2); otherwise the session is read-only.
-//! 5. The input line is empty (someone typing at the desk, or a menu, → refuse with 409).
+//! 5. The input line is empty (someone typing at the desk, or a numbered menu, → refuse with 409).
 //! 6. Paste + submit; tmux and iTerm2 re-check identity/foreground right before Return.
 //! 7. Confirm arrival: Claude's `UserPromptSubmit` hook, else the transcript's last prompt.
 //!    Never re-send automatically.
@@ -227,6 +227,13 @@ fn type_into(s: &Session, text: &str) -> Result<&'static str, Refused> {
                 409,
                 "desk_typing",
                 format!("Something is already in the agent's input at the computer (\u{201c}{t}\u{201d}). Not typing over it."),
+            ));
+        }
+        InputLine::Menu => {
+            return Err(refuse(
+                409,
+                "needs_answer",
+                "The agent is showing a question with numbered choices (for example whether to trust this folder). Answer it on the Screen view, then send your message.",
             ));
         }
         InputLine::Unknown => {
