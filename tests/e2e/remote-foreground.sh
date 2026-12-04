@@ -43,6 +43,7 @@ for s in json.load(sys.stdin)['sessions']:
 done
 diag(){ echo "--- sessions:"; api "$B/api/sessions" | head -c 3000; echo; echo "--- serve.log:"; tail -40 "$W/serve.log"; echo "--- processes:"; ps -eo pid,ppid,pgid,tpgid,tty,stat,args | grep -E "fake-agent|bin/ssh|bin/claude|tmux" | grep -v grep; echo "--- pane:"; $T capture-pane -p -t a 2>/dev/null | tail -15; echo "--- pane errors:"; cat "$W/pane.err" 2>/dev/null; echo "--- fake ssh:"; ls -l "$W/bin/ssh"; ("$W/bin/ssh" 0.1; echo "exit $?") 2>&1 | head -3; }
 [ -n "$SID" ] && ok "fake agent listed as live ($SID)" || { bad "not listed"; diag; exit 1; }
+pgrep -f "^$W/bin/ssh 600" >/dev/null && ok "fake ssh running in the pane" || { bad "fake ssh not running"; diag; exit 1; }
 ENC=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" "$SID")
 TR=$(ls "$W"/home/.claude/projects/*/"${SID#claude:}".jsonl 2>/dev/null)
 
