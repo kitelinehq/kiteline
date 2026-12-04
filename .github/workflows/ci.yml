@@ -1,7 +1,8 @@
 name: ci
 
-# Ubuntu runs on every push and pull request. macOS (10x the minutes on a private repo) and the release
-# binary jobs run only on manual dispatch, release tags and the nightly schedule.
+# Ubuntu (job linux) runs on every push and pull request. macOS (10x the minutes on a private repo), the
+# release-binary job (install.sh + systemd --user) and the release-config job run only on manual dispatch,
+# release tags (v*) and the nightly schedule.
 on:
   push:
     branches: [main]
@@ -70,9 +71,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-14: Apple silicon. macos-13: Intel, and no sha256sum (the installer's shasum fallback).
-        # If GitHub has retired the macos-13 image, swap it for the current Intel label (macos-15-intel).
-        os: [macos-14, macos-13]
+        # macos-15: Apple silicon. macos-15-intel: Intel (x86_64 build and the Intel install path).
+        os: [macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -115,7 +115,7 @@ jobs:
   # The binary users download: static musl, profile dist (what cargo-dist builds), through install/install.sh
   # from a local fake release, then the real systemd --user service: install, crash restart, upgrade, uninstall.
   linux-release-binary:
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
@@ -149,11 +149,12 @@ jobs:
           sudo loginctl enable-linger "$(id -un)"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           for i in $(seq 1 20); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 0.5; done
+          [ -S "$XDG_RUNTIME_DIR/bus" ] || { echo "::error::no user D-Bus at $XDG_RUNTIME_DIR/bus after 10 s"; exit 1; }
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
           KL="$PWD/target/$TARGET/dist/kl" tests/linux/systemd.sh
 
   release-config:
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

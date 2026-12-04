@@ -54,12 +54,26 @@ open(dst, "wb").write(b.replace(cur.encode(), old.encode()))' "$src" "$dst" "$cu
   echo "$old"
 }
 
-# serve DIR: static HTTP server on 127.0.0.1 (python3 -m http.server). Sets SERVE_PID and SERVE_URL.
+# A static file server like `python3 -m http.server`, plus redirects: a request for PATH answers
+# 302 -> (content of DIR/PATH.redirect) when that file exists (GitHub's releases/latest -> releases/tag/<tag>).
+SERVE_PY='
+import functools, http.server, os, sys
+class H(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        r = self.translate_path(self.path.split("?")[0]) + ".redirect"
+        if os.path.isfile(r):
+            self.send_response(302); self.send_header("Location", open(r).read().strip()); self.end_headers(); return
+        super().do_GET()
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[2])), functools.partial(H, directory=sys.argv[1])).serve_forever()
+'
+
+# serve DIR: static HTTP server on 127.0.0.1 with .redirect support (above). Sets SERVE_PID and SERVE_URL.
 serve() {
   local dir=$1 port i
   for _ in 1 2 3 4 5; do
     port=$((30000 + RANDOM % 20000))
-    python3 -m http.server --bind 127.0.0.1 --directory "$dir" "$port" >/dev/null 2>&1 &
+    python3 -I -c "$SERVE_PY" "$dir" "$port" >/dev/null 2>&1 &
     SERVE_PID=$!
     SERVE_URL="http://127.0.0.1:$port"
     for i in $(seq 1 50); do

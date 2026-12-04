@@ -6,3 +6,4 @@
 /web/test/results
 .DS_Store
 /target-linux
+.gate-logs/

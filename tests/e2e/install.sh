@@ -35,6 +35,13 @@ cp "$R/old/kiteline-$TARGET.tar.gz" "$R/tampered/"        # a valid archive, but
 cp "$R/good/kiteline-$TARGET.tar.gz" "$R/nosum/"
 cp "$R/good/kiteline-$TARGET.tar.gz" "$R/noline/"
 printf '%s *kiteline-some-other-target.tar.gz\n' "$(sha256_of "$R/good/kiteline-$TARGET.tar.gz")" > "$R/noline/sha256.sum"
+printf '#!/bin/sh\nexit 1\n' > "$W/kl-broken"; chmod 755 "$W/kl-broken"
+make_release "$R/broken" "$W/kl-broken"                    # correct checksums, but kl does not run
+# A GitHub-like host: releases/latest redirects to tag v1.2.3 (the current build). releases/latest/download/
+# holds the OLD build, as if a newer release went live mid-install: the installer must not mix them.
+GH="$R/gh/acme/kl/releases"; mkdir -p "$GH/download" "$GH/tag" "$GH/latest"
+cp -R "$R/good" "$GH/download/v1.2.3"; cp -R "$R/old" "$GH/latest/download"; echo tag > "$GH/tag/v1.2.3"
+echo "/gh/acme/kl/releases/tag/v1.2.3" > "$GH/latest.redirect"
 serve "$R" || exit 1
 
 # run SHELL LOG ENV... : the installer under SHELL, with a clean HOME and PATH that does not include the target.
@@ -104,6 +111,38 @@ fi
 RUN_PATH="$W/tools-none" run "$SH" "$W/notool.log" KITELINE_INSTALL_BASE="$SERVE_URL/good" KITELINE_INSTALL_DIR="$W/notool"; rc=$?
 [ $rc != 0 ] && [ ! -e "$W/notool/kl" ] && grep -q "cannot verify the download" "$W/notool.log" && ok "no checksum tool: refuses to install" || bad "no tool (rc $rc): $(cat "$W/notool.log")"
 
+# "latest" is resolved to a tag once, and both files come from that tag.
+run "$SH" "$W/latest.log" KITELINE_RELEASES_HOST="$SERVE_URL/gh" KITELINE_REPO=acme/kl KITELINE_INSTALL_DIR="$W/latest"; rc=$?
+[ $rc = 0 ] && [ "$("$W/latest/kl" --version 2>/dev/null)" = "$VER" ] && grep -q "release v1.2.3 from $SERVE_URL/gh/acme/kl" "$W/latest.log" \
+  && ok "latest: follows the releases/latest redirect to v1.2.3 and installs that tag" || bad "latest redirect (rc $rc): $(cat "$W/latest.log")"
+run "$SH" "$W/latest404.log" KITELINE_RELEASES_HOST="$SERVE_URL/gh" KITELINE_REPO=acme/none KITELINE_INSTALL_DIR="$W/latest404"; rc=$?
+[ $rc != 0 ] && grep -q "could not find the latest release of acme/none" "$W/latest404.log" && ok "latest: no release -> clear error" || bad "latest 404 (rc $rc): $(cat "$W/latest404.log")"
+
+# A new kl that does not run: refused before anything is replaced; the old install keeps working.
+B="$W/broken-bin"; run "$SH" "$W/b0.log" KITELINE_INSTALL_BASE="$SERVE_URL/good" KITELINE_INSTALL_DIR="$B"
+before=$(sha256_of "$B/kiteline")
+run "$SH" "$W/b1.log" KITELINE_INSTALL_BASE="$SERVE_URL/broken" KITELINE_INSTALL_DIR="$B"; rc=$?
+[ $rc != 0 ] && grep -q "the downloaded kl does not run on this computer; nothing was changed" "$W/b1.log" && ok "broken new binary refused" || bad "broken (rc $rc): $(cat "$W/b1.log")"
+[ "$("$B/kl" --version 2>/dev/null)" = "$VER" ] && [ "$(sha256_of "$B/kiteline")" = "$before" ] && ok "broken new binary: old kl and kiteline intact" || bad "old install damaged by a broken download"
+ls -a "$B" | grep -q '\.new\.' && bad "staged files left after a failed install: $(ls -a "$B")" || ok "failed install leaves no staged .new files"
+
+# mktemp failing: a clear error.
+mkdir -p "$W/nomktemp"; printf '#!/bin/sh\nexit 1\n' > "$W/nomktemp/mktemp"; chmod +x "$W/nomktemp/mktemp"
+RUN_PATH="$W/nomktemp:/usr/bin:/bin:$(dirname "$(command -v curl)")" run "$SH" "$W/mktemp.log" KITELINE_INSTALL_BASE="$SERVE_URL/good" KITELINE_INSTALL_DIR="$W/mk"; rc=$?
+[ $rc != 0 ] && grep -q "cannot create a temp folder" "$W/mktemp.log" && ok "mktemp failure: clear error" || bad "mktemp (rc $rc): $(cat "$W/mktemp.log")"
+
+# wget instead of curl: GNU wget gets --https-only for https; a wget without it (busybox) and file:// URLs are refused.
+mkbin "$W/tools-wget" $(echo " $TOOLS " | sed 's/ curl / /') shasum sha256sum grep tail
+printf '#!/bin/sh\n[ "$1" = --help ] && { [ -n "$FAKE_GNU" ] && echo "  --https-only  only follow secure HTTPS links"; exit 0; }\necho "$*" >> "%s/wget.log"; exit 4\n' "$W" > "$W/tools-wget/wget"
+chmod +x "$W/tools-wget/wget"
+[ ! -e "$W/tools-wget/curl" ] || bad "tools-wget has curl"
+: > "$W/wget.log"; RUN_PATH="$W/tools-wget" run "$SH" "$W/wget1.log" FAKE_GNU=1 KITELINE_VERSION=v1.0.0 KITELINE_INSTALL_DIR="$W/wg"
+grep -q -- "--https-only -O .*https://github.com/kitelinehq/kiteline/releases/download/v1.0.0/" "$W/wget.log" && ok "wget: downloads with --https-only" || bad "wget https-only: $(cat "$W/wget.log" "$W/wget1.log")"
+: > "$W/wget.log"; RUN_PATH="$W/tools-wget" run "$SH" "$W/wget2.log" KITELINE_VERSION=v1.0.0 KITELINE_INSTALL_DIR="$W/wg"; rc=$?
+[ $rc != 0 ] && [ ! -s "$W/wget.log" ] && grep -q "install curl" "$W/wget2.log" && ok "wget without --https-only (busybox): refused, asks for curl" || bad "busybox wget (rc $rc): $(cat "$W/wget2.log")"
+RUN_PATH="$W/tools-wget" run "$SH" "$W/wget3.log" FAKE_GNU=1 KITELINE_INSTALL_BASE="file://$R/good" KITELINE_INSTALL_DIR="$W/wg"; rc=$?
+[ $rc != 0 ] && grep -q "file:// URLs need curl" "$W/wget3.log" && ok "wget: file:// refused" || bad "wget file (rc $rc): $(cat "$W/wget3.log")"
+
 # Unwritable folder: a clear error, no sudo.
 mkdir -p "$W/ro"; chmod 555 "$W/ro"
 run "$SH" "$W/ro.log" KITELINE_INSTALL_BASE="$SERVE_URL/good" KITELINE_INSTALL_DIR="$W/ro"; rc=$?
@@ -128,7 +167,7 @@ EOF
 chmod +x "$W/fake/"*
 detect() { # OS ARCH [ROSETTA] -> archive name the installer asks for
   : > "$W/fake.log"
-  RUN_PATH="$W/fake:/usr/bin:/bin" run "$SH" "$W/detect.log" FAKE_OS="$1" FAKE_ARCH="$2" FAKE_ROSETTA="${3:-0}" FAKE_LOG="$W/fake.log" KITELINE_INSTALL_DIR="$W/detect"
+  RUN_PATH="$W/fake:/usr/bin:/bin" run "$SH" "$W/detect.log" FAKE_OS="$1" FAKE_ARCH="$2" FAKE_ROSETTA="${3:-0}" FAKE_LOG="$W/fake.log" KITELINE_VERSION=v1.0.0 KITELINE_INSTALL_DIR="$W/detect"
   sed -n 's#^URL .*/##p' "$W/fake.log" | head -1
 }
 [ "$(detect Darwin arm64)" = kiteline-aarch64-apple-darwin.tar.gz ] && ok "detect macOS arm64" || bad "macOS arm64: $(detect Darwin arm64)"
@@ -138,9 +177,15 @@ detect() { # OS ARCH [ROSETTA] -> archive name the installer asks for
 [ "$(detect Linux aarch64)" = kiteline-aarch64-unknown-linux-musl.tar.gz ] && ok "detect Linux aarch64 (static musl)" || bad "Linux aarch64"
 detect FreeBSD amd64 >/dev/null; grep -q "unsupported OS: FreeBSD" "$W/detect.log" && ok "unsupported OS refused" || bad "FreeBSD: $(cat "$W/detect.log")"
 detect Linux riscv64 >/dev/null; grep -q "unsupported CPU: riscv64" "$W/detect.log" && ok "unsupported CPU refused" || bad "riscv64: $(cat "$W/detect.log")"
-detect Linux x86_64 >/dev/null
-grep -q "^URL https://github.com/kitelinehq/kiteline/releases/latest/download/kiteline-x86_64-unknown-linux-musl.tar.gz" "$W/fake.log" \
-  && ok "default URL: latest GitHub release" || bad "default URL: $(cat "$W/fake.log")"
+: > "$W/fake.log"; RUN_PATH="$W/fake:/usr/bin:/bin" run "$SH" "$W/detect.log" FAKE_OS=Linux FAKE_ARCH=x86_64 FAKE_LOG="$W/fake.log" KITELINE_INSTALL_DIR="$W/detect"
+[ "$(head -1 "$W/fake.log")" = "URL https://github.com/kitelinehq/kiteline/releases/latest" ] && [ "$(wc -l < "$W/fake.log" | tr -d ' ')" = 1 ] \
+  && grep -q "could not find the latest release of kitelinehq/kiteline" "$W/detect.log" \
+  && ok "default: resolves kitelinehq/kiteline releases/latest to a tag first (no latest/download URLs)" || bad "default URL: $(cat "$W/fake.log" "$W/detect.log")"
+: > "$W/fake.log"; RUN_PATH="$W/fake:/usr/bin:/bin" run "$SH" "$W/detect.log" FAKE_OS=Linux FAKE_ARCH=x86_64 FAKE_LOG="$W/fake.log" KITELINE_REPO=example/kl-fork KITELINE_VERSION=v1.0.0 KITELINE_INSTALL_DIR="$W/detect"
+grep -q "^URL https://github.com/example/kl-fork/releases/download/v1.0.0/kiteline-x86_64-unknown-linux-musl.tar.gz" "$W/fake.log" && grep -q "release v1.0.0 from https://github.com/example/kl-fork" "$W/detect.log" \
+  && ok "KITELINE_REPO overrides the repository, which is printed" || bad "KITELINE_REPO: $(cat "$W/fake.log" "$W/detect.log")"
+RUN_PATH="$W/fake:/usr/bin:/bin" run "$SH" "$W/detect.log" FAKE_OS=Linux FAKE_ARCH=x86_64 FAKE_LOG="$W/fake.log" KITELINE_REPO='bad repo' KITELINE_INSTALL_DIR="$W/detect"
+grep -q "KITELINE_REPO must look like owner/name" "$W/detect.log" && ok "malformed KITELINE_REPO refused" || bad "bad repo: $(cat "$W/detect.log")"
 : > "$W/fake.log"; RUN_PATH="$W/fake:/usr/bin:/bin" run "$SH" "$W/detect.log" FAKE_OS=Linux FAKE_ARCH=x86_64 FAKE_LOG="$W/fake.log" KITELINE_VERSION=v9.8.7 KITELINE_INSTALL_DIR="$W/detect"
 grep -q "^URL https://github.com/kitelinehq/kiteline/releases/download/v9.8.7/" "$W/fake.log" && ok "KITELINE_VERSION picks that release" || bad "KITELINE_VERSION: $(cat "$W/fake.log")"
 

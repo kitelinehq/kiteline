@@ -2,21 +2,25 @@
 # Build the release extras from the cargo-dist archives (no rebuild): install.sh pointed at this repo's
 # releases, the Homebrew formula, and .deb/.rpm for both Linux CPUs (nfpm, packaging/nfpm.yaml).
 # Runs in .github/workflows/release-packages.yml; tests/e2e/release-config.sh runs it with a fake nfpm.
-# Usage: build-packages.sh ARCHIVE_DIR OUT_DIR VERSION REPO    (VERSION without v, REPO = owner/name)
+# Usage: build-packages.sh ARCHIVE_DIR OUT_DIR VERSION TAG REPO
+#   VERSION without v (plan app_version), TAG = the release tag (plan announcement_tag, must be vVERSION),
+#   REPO = owner/name
 # NFPM=path overrides the nfpm binary.
 set -euo pipefail
-[ $# = 4 ] || { echo "usage: $0 ARCHIVE_DIR OUT_DIR VERSION REPO" >&2; exit 2; }
-src=$(cd "$1" && pwd) out=$2 version=$3 repo=$4
+[ $# = 5 ] || { echo "usage: $0 ARCHIVE_DIR OUT_DIR VERSION TAG REPO" >&2; exit 2; }
+src=$(cd "$1" && pwd) out=$2 version=$3 tag=$4 repo=$5
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 NFPM=${NFPM:-nfpm}
 case "$repo" in */*) ;; *) echo "REPO must be owner/name: $repo" >&2; exit 2 ;; esac
+# The download URLs use the real tag; a tag that is not exactly v<version> would give dead URLs, so stop.
+[ "$tag" = "v$version" ] || { echo "release tag $tag does not match version $version (expected v$version)" >&2; exit 1; }
 mkdir -p "$out"; out=$(cd "$out" && pwd)
 
-# install.sh: the same script, with the release repo of the build (forks and the final org both work).
-sed "s#^REPO=\".*\"#REPO=\"$repo\"#" "$ROOT/install/install.sh" > "$out/install.sh"
-grep -q "^REPO=\"$repo\"$" "$out/install.sh" || { echo "could not set REPO in install.sh" >&2; exit 1; }
+# install.sh: the same script, defaulting to the release repo of the build (forks and the final org both work).
+sed "s#^DEFAULT_REPO=\".*\"#DEFAULT_REPO=\"$repo\"#" "$ROOT/install/install.sh" > "$out/install.sh"
+grep -q "^DEFAULT_REPO=\"$repo\"$" "$out/install.sh" || { echo "could not set DEFAULT_REPO in install.sh" >&2; exit 1; }
 
-"$ROOT/packaging/homebrew/gen-formula.sh" "$version" "https://github.com/$repo/releases/download/v$version" "$src" > "$out/kiteline.rb"
+"$ROOT/packaging/homebrew/gen-formula.sh" "$version" "https://github.com/$repo/releases/download/$tag" "$src" > "$out/kiteline.rb"
 
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 for pair in x86_64:amd64 aarch64:arm64; do

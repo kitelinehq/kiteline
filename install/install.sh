@@ -10,13 +10,21 @@
 # Settings (environment variables):
 #   KITELINE_VERSION       release tag to install, e.g. v0.1.0 (default: the latest release)
 #   KITELINE_INSTALL_DIR   where the binaries go (default: ~/.local/bin)
+#   KITELINE_REPO          GitHub repository (owner/name) to install from (default: below)
+#   KITELINE_RELEASES_HOST where that repository lives (default: https://github.com; mirrors and tests)
 #   KITELINE_INSTALL_BASE  URL of a folder holding the release files (kiteline-<target>.tar.gz and sha256.sum);
 #                          for private release candidates, mirrors and tests. Overrides KITELINE_VERSION.
+#
+# "Latest" is resolved to a tag once (GitHub's releases/latest redirect), and both the archive and sha256.sum
+# come from that tag, so a release published in between cannot mix files from two versions.
 #
 # POSIX sh only (runs under dash, busybox ash, bash and zsh's sh mode).
 set -eu
 
-REPO="kitelinehq/kiteline"
+DEFAULT_REPO="kitelinehq/kiteline"
+REPO=${KITELINE_REPO:-$DEFAULT_REPO}
+HOST=${KITELINE_RELEASES_HOST:-https://github.com}
+HOST=${HOST%/}
 APP="kiteline"
 BINS="kl kiteline"
 
@@ -42,16 +50,44 @@ detect_target() {
   echo "$arch_part-$os_part"
 }
 
-# fetch URL FILE. HTTPS only, unless KITELINE_INSTALL_BASE itself is an http:// or file:// URL (tests, mirrors).
+# fetch URL FILE. HTTPS only (redirects too), unless the URL itself is http:// or file:// (tests, mirrors).
 fetch() {
   case "$1" in http://*) proto='=http,https' ;; file://*) proto='=file' ;; *) proto='=https' ;; esac
   if has curl; then
     curl --proto "$proto" --tlsv1.2 -fsSL --retry 2 -o "$2" "$1"
   elif has wget; then
-    wget -q -O "$2" "$1"
+    wget_check "$1"
+    case "$1" in https://*) wget -q --https-only -O "$2" "$1" ;; *) wget -q -O "$2" "$1" ;; esac
   else
     die "need curl or wget to download"
   fi
+}
+
+# wget can only be trusted with --https-only (GNU wget; busybox wget has no such option) and cannot read file://.
+wget_check() {
+  case "$1" in
+    file://*) die "file:// URLs need curl; install curl and run this again" ;;
+    https://*) wget --help 2>&1 | grep -q -- '--https-only' || die "this wget cannot be limited to HTTPS (busybox?); install curl and run this again" ;;
+  esac
+}
+
+# latest_tag -> the tag GitHub's releases/latest redirects to (e.g. v0.1.0).
+latest_tag() {
+  url="$HOST/$REPO/releases/latest"
+  case "$url" in http://*) proto='=http,https' ;; *) proto='=https' ;; esac
+  if has curl; then
+    final=$(curl --proto "$proto" --tlsv1.2 -fsSL --retry 2 -o /dev/null -w '%{url_effective}' "$url") || return 1
+  elif has wget; then
+    wget_check "$url"
+    case "$url" in https://*) hs=--https-only ;; *) hs= ;; esac
+    final=$(wget $hs -S --max-redirect=0 -O /dev/null "$url" 2>&1 | awk 'tolower($1) == "location:" { print $2 }' | tr -d '\r' | tail -n 1)
+  else
+    die "need curl or wget to download"
+  fi
+  tag=${final##*/releases/tag/}
+  [ -n "$final" ] && [ "$tag" != "$final" ] || return 1
+  case "$tag" in "" | *[!A-Za-z0-9._+-]*) return 1 ;; esac
+  echo "$tag"
 }
 
 # sha256 FILE -> lowercase hex digest. sha256sum (Linux, macOS 14+), else shasum (every macOS, Perl).
@@ -73,22 +109,38 @@ path_has() {
   case ":${PATH:-}:" in *":$1:"*) return 0 ;; *) return 1 ;; esac
 }
 
+# Remove the download folder and any staged binaries (on success they have already been renamed).
+cleanup() {
+  [ -n "${tmp:-}" ] && rm -rf "$tmp"
+  if [ -n "${dir:-}" ]; then for b in $BINS; do rm -f "$dir/.$b.new.$$"; done; fi
+}
+
 main() {
   target=$(detect_target)
   archive="$APP-$target.tar.gz"
+  [ -n "${HOME:-}" ] || die "HOME is not set"
+  dir=""
+  tmp=""
+  trap cleanup EXIT
+  trap 'cleanup; exit 130' INT TERM
   if [ -n "${KITELINE_INSTALL_BASE:-}" ]; then
     base=${KITELINE_INSTALL_BASE%/}
-  elif [ -n "${KITELINE_VERSION:-}" ]; then
-    base="https://github.com/$REPO/releases/download/$KITELINE_VERSION"
   else
-    base="https://github.com/$REPO/releases/latest/download"
+    case "$REPO" in */*) ;; *) die "KITELINE_REPO must look like owner/name, not: $REPO" ;; esac
+    case "$REPO" in *[!A-Za-z0-9._/-]* | */*/*) die "KITELINE_REPO must look like owner/name, not: $REPO" ;; esac
+    if [ -n "${KITELINE_VERSION:-}" ]; then
+      tag=$KITELINE_VERSION
+    else
+      say "finding the latest release of $REPO"
+      tag=$(latest_tag) || die "could not find the latest release of $REPO at $HOST/$REPO/releases/latest"
+    fi
+    say "release $tag from $HOST/$REPO"
+    base="$HOST/$REPO/releases/download/$tag"
   fi
-  [ -n "${HOME:-}" ] || die "HOME is not set"
   dir=${KITELINE_INSTALL_DIR:-$HOME/.local/bin}
 
-  tmp=$(mktemp -d 2>/dev/null || mktemp -d -t kiteline)
-  trap 'rm -rf "$tmp"' EXIT
-  trap 'rm -rf "$tmp"; exit 130' INT TERM
+  tmp=$(mktemp -d 2>/dev/null || mktemp -d -t kiteline 2>/dev/null) || die "cannot create a temp folder"
+  [ -n "$tmp" ] && [ -d "$tmp" ] || die "cannot create a temp folder"
 
   say "downloading $archive from $base"
   fetch "$base/$archive" "$tmp/$archive" || die "download failed: $base/$archive"
@@ -118,14 +170,17 @@ main() {
 
   mkdir -p "$dir" 2>/dev/null || die "cannot create $dir (set KITELINE_INSTALL_DIR to a folder you own)"
   [ -w "$dir" ] || die "$dir is not writable (set KITELINE_INSTALL_DIR to a folder you own; this installer never uses sudo)"
-  # Copy next to the target, then rename: atomic, and a running kl (e.g. the old version) keeps working.
+  # Stage both next to the target and check the new kl runs here before touching the installed copies; then
+  # rename (atomic, and a running kl, e.g. the old version, keeps working). On any failure the old install stays.
   for b in $BINS; do
-    cp "$src/$b" "$dir/.$b.new.$$"
+    cp "$src/$b" "$dir/.$b.new.$$" || die "cannot write to $dir"
     chmod 755 "$dir/.$b.new.$$"
-    mv -f "$dir/.$b.new.$$" "$dir/$b"
   done
-
-  version=$("$dir/kl" --version 2>/dev/null) || die "installed $dir/kl but it does not run on this computer"
+  version=$("$dir/.kl.new.$$" --version 2>/dev/null) || die "the downloaded kl does not run on this computer; nothing was changed in $dir"
+  case "$version" in kl\ *) ;; *) die "the downloaded kl does not run on this computer; nothing was changed in $dir" ;; esac
+  for b in $BINS; do
+    mv -f "$dir/.$b.new.$$" "$dir/$b" || die "could not replace $dir/$b"
+  done
   say "installed $version to $dir (kl, kiteline)"
 
   if ! path_has "$dir"; then

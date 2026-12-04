@@ -6,17 +6,20 @@
 # byte-for-byte untouched. Ends with `kl uninstall`. (tests/linux/systemd-docker.sh adds linger-off and reboot.)
 #
 # Writes ~/.config/systemd/user/kiteline.service, so it only runs where that is safe: CI (CI=true) or
-# KL_SYSTEMD_HOST=1, and never over an existing kiteline.service. Skips (exit 0) without systemd --user.
+# KL_SYSTEMD_HOST=1, and never over an existing kiteline.service. Without systemd --user, or over an existing unit,
+# it skips (exit 0), except under CI=true, where both are failures (exit 1) so a broken runner cannot pass silently.
 # Run: tests/linux/systemd.sh   (needs: Linux, systemd --user, target/debug/kl, python3, curl)
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 KL="${KL:-$ROOT/target/debug/kl}"
 skip(){ echo "SKIP  $*"; exit 0; }
+# In CI the job exists to run this test, so a missing user manager or a leftover unit is a failure, not a skip.
+need(){ if [ "${CI:-}" = true ]; then echo "FAIL  $* (CI=true: this job must run the test)"; exit 1; fi; skip "$@"; }
 [ "$(uname -s)" = Linux ] || skip "not Linux"
 [ "${CI:-}" = true ] || [ "${KL_SYSTEMD_HOST:-}" = 1 ] || skip "writes a real user unit; set KL_SYSTEMD_HOST=1 to run outside CI"
-systemctl --user show-environment >/dev/null 2>&1 || skip "systemd --user is not available (no user manager / XDG_RUNTIME_DIR)"
+systemctl --user show-environment >/dev/null 2>&1 || need "systemd --user is not available (no user manager / XDG_RUNTIME_DIR)"
 UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/kiteline.service"
-[ -e "$UNIT" ] && skip "$UNIT already exists; not touching a real install"
+[ -e "$UNIT" ] && need "$UNIT already exists; not touching a real install"
 [ -x "$KL" ] || { echo "no $KL (cargo build -p kiteline)"; exit 1; }
 
 . "$ROOT/tests/e2e/release-lib.sh"

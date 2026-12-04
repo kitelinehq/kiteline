@@ -5,8 +5,11 @@
 #    kl, kiteline, LICENSE and NOTICE inside, plus the unified sha256.sum the installer verifies against;
 #  - .github/workflows/release.yml is what `dist generate` makes (packaging/dist-generate.sh --check);
 #  - every workflow and packaging YAML parses; the reusable release-packages workflow exists;
+#  - release.yml: no secrets for the packages job, draft release published after upload; nfpm pinned + verified;
 #  - packaging/build-packages.sh on fake release archives with a fake nfpm: install.sh pointed at the repo,
-#    a Homebrew formula with the right checksums that passes `ruby -c`, deb+rpm for amd64 and arm64.
+#    a Homebrew formula with the right checksums that passes `ruby -c`, deb+rpm for amd64 and arm64, and a
+#    refusal when the release tag is not v<version>;
+#  - tests/linux/systemd.sh fails (not skips) under CI=true without systemd --user or over an existing unit.
 # Skips the dist steps without `dist`, the Ruby checks without `ruby`. Run: tests/e2e/release-config.sh
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd); cd "$ROOT"
@@ -25,7 +28,7 @@ printf '#!/bin/sh\ncase "$1" in -s) echo "$FAKE_OS" ;; *) echo "$FAKE_ARCH" ;; e
 printf '#!/bin/sh\nfor a; do last=$a; done; echo "$last" >> "$FAKE_LOG"; exit 22\n' > "$W/fake/curl"
 printf '#!/bin/sh\necho 0\n' > "$W/fake/sysctl"; chmod +x "$W/fake/"*
 want() { : > "$W/urls"
-  env -i PATH="$W/fake:/usr/bin:/bin" HOME="$W" FAKE_OS="$1" FAKE_ARCH="$2" FAKE_LOG="$W/urls" KITELINE_INSTALL_DIR="$W/x" sh install/install.sh >/dev/null 2>&1
+  env -i PATH="$W/fake:/usr/bin:/bin" HOME="$W" FAKE_OS="$1" FAKE_ARCH="$2" FAKE_LOG="$W/urls" KITELINE_VERSION=v1.0.0 KITELINE_INSTALL_DIR="$W/x" sh install/install.sh >/dev/null 2>&1
   sed -n '1s#.*/##p' "$W/urls"; }
 INSTALLER_NAMES="$(want Darwin arm64) $(want Darwin x86_64) $(want Linux aarch64) $(want Linux x86_64)"
 grep -q 'fetch "$base/sha256.sum"' install/install.sh && ok "installer verifies against sha256.sum" || bad "installer checksum file name changed"
@@ -70,11 +73,23 @@ if command -v ruby >/dev/null 2>&1; then
   ruby -ryaml -e '
     d = YAML.load_file(".github/workflows/ci.yml"); j = d["jobs"]
     mac = j["macos"]; gate = mac["if"].to_s
-    ok = mac["strategy"]["matrix"]["os"].sort == %w[macos-13 macos-14] &&
+    rb = j["linux-release-binary"]; sd = rb["steps"].find { |s| s["run"].to_s.include?("tests/linux/systemd.sh") }
+    ok = mac["strategy"]["matrix"]["os"].sort == %w[macos-15 macos-15-intel] &&
       %w[workflow_dispatch schedule refs/tags/].all? { |w| gate.include?(w) } && !gate.include?("pull_request") &&
-      j["linux"]["if"].nil? && j["linux-release-binary"]["steps"].any? { |s| s["run"].to_s.include?("tests/linux/systemd.sh") } &&
-      j["linux-release-binary"]["steps"].any? { |s| s["run"].to_s.include?("tests/e2e/install.sh") }
-    exit(ok ? 0 : 1)' && ok "ci.yml: Ubuntu always; macos-14 + macos-13 only on dispatch/schedule/tags; release binary: install + systemd" || bad "ci.yml job layout"
+      rb["if"] == gate && j["release-config"]["if"] == gate &&
+      j["linux"]["if"].nil? && sd && sd["run"].include?("::error::no user D-Bus") &&
+      rb["steps"].any? { |s| s["run"].to_s.include?("tests/e2e/install.sh") }
+    exit(ok ? 0 : 1)' && ok "ci.yml: Ubuntu always; macos-15 + macos-15-intel, release-binary and release-config only on dispatch/schedule/tags; release binary: install + systemd (fails without a user bus)" || bad "ci.yml job layout"
+  ruby -ryaml -e '
+    j = YAML.load_file(".github/workflows/release.yml")["jobs"]; pk = j["custom-release-packages"] || j.values.find { |x| x["uses"].to_s.include?("release-packages.yml") }
+    run = j["host"]["steps"].map { |s| s["run"].to_s }.join("\n")
+    exit(pk && !pk.key?("secrets") && run =~ /gh release create .* --draft artifacts\/\*\n\s*gh release edit .* --draft=false/ ? 0 : 1)' \
+    && ok "release.yml: packages job gets no secrets; GitHub Release created as a draft, published after every upload" || bad "release.yml: secrets inherit or no draft-then-publish"
+  ruby -ryaml -e '
+    st = YAML.load_file(".github/workflows/release-packages.yml")["jobs"].values.flat_map { |x| x["steps"] }
+    i = st.find { |s| s["name"].to_s.include?("nfpm") && s["run"].to_s.include?("sha256sum -c") }
+    exit(i && i["env"]["NFPM_SHA256"] =~ /\A\h{64}\z/ && i["env"]["NFPM_VERSION"] =~ /\A\d+\.\d+\.\d+\z/ && !st.any? { |s| s["run"].to_s.include?("go install") || s["uses"].to_s.include?("setup-go") } ? 0 : 1)' \
+    && ok "release-packages.yml: nfpm from a pinned release tarball, sha256 verified (no go install)" || bad "nfpm install not pinned+verified"
 else
   echo "SKIP  YAML checks (no ruby)"
 fi
@@ -96,17 +111,40 @@ case "$5" in deb) n="kiteline_${VERSION}_$ARCH.deb" ;; rpm) n="kiteline-$VERSION
 echo fake > "$7/$n"
 EOF
 chmod +x "$W/nfpm"
-NFPM="$W/nfpm" NFPM_LOG="$W/nfpm.log" packaging/build-packages.sh "$W/rel" "$W/out" 9.8.7 example/kiteline-fork >"$W/bp.log" 2>&1 \
+NFPM="$W/nfpm" NFPM_LOG="$W/nfpm.log" packaging/build-packages.sh "$W/rel" "$W/out" 9.8.7 v9.8.7 example/kiteline-fork >"$W/bp.log" 2>&1 \
   && ok "build-packages.sh runs" || bad "build-packages: $(cat "$W/bp.log")"
 [ "$(sort "$W/nfpm.log" 2>/dev/null | tr '\n' ,)" = "deb amd64 9.8.7,deb arm64 9.8.7,rpm amd64 9.8.7,rpm arm64 9.8.7," ] \
   && ok "nfpm: deb + rpm for amd64 and arm64" || bad "nfpm calls: $(cat "$W/nfpm.log" 2>/dev/null)"
-grep -q '^REPO="example/kiteline-fork"$' "$W/out/install.sh" && sh -n "$W/out/install.sh" && ok "release install.sh points at the building repo" || bad "install.sh REPO"
-diff <(grep -v '^REPO=' install/install.sh) <(grep -v '^REPO=' "$W/out/install.sh") >/dev/null && ok "release install.sh otherwise identical" || bad "install.sh changed beyond REPO"
+grep -q '^DEFAULT_REPO="example/kiteline-fork"$' "$W/out/install.sh" && sh -n "$W/out/install.sh" && ok "release install.sh defaults to the building repo" || bad "install.sh DEFAULT_REPO"
+diff <(grep -v '^DEFAULT_REPO=' install/install.sh) <(grep -v '^DEFAULT_REPO=' "$W/out/install.sh") >/dev/null && ok "release install.sh otherwise identical (KITELINE_REPO still overrides)" || bad "install.sh changed beyond DEFAULT_REPO"
+grep -q '^DEFAULT_REPO="kitelinehq/kiteline"$' install/install.sh && grep -q '^REPO=${KITELINE_REPO:-$DEFAULT_REPO}$' install/install.sh \
+  && ok "install.sh: default repo kitelinehq/kiteline, KITELINE_REPO overrides" || bad "install.sh default repo"
 f="$W/out/kiteline.rb"; n=0
 for t in $TARGETS; do grep -qF "sha256 \"$(sha256_of "$W/rel/kiteline-$t.tar.gz")\"" "$f" && grep -qF "releases/download/v9.8.7/kiteline-$t.tar.gz\"" "$f" && n=$((n+1)); done
 [ $n = 4 ] && grep -q 'version "9.8.7"' "$f" && ok "formula: version, 4 URLs and checksums" || bad "formula ($n/4): $(cat "$f")"
 if command -v ruby >/dev/null 2>&1; then ruby -c "$f" >/dev/null && ok "formula: ruby -c" || bad "formula syntax"; fi
 [ -f "$W/out/kiteline.rb.sha256" ] && [ -f "$W/out/kiteline_9.8.7_amd64.deb.sha256" ] && ok "a .sha256 next to every package" || bad "package checksums: $(ls "$W/out")"
+# The formula URLs use the plan's tag; a tag that is not v<version> would give dead URLs, so the build stops.
+NFPM="$W/nfpm" NFPM_LOG=/dev/null packaging/build-packages.sh "$W/rel" "$W/out2" 9.8.7 kiteline-v9.8.7 example/kiteline-fork >"$W/bp2.log" 2>&1; rc=$?
+[ $rc != 0 ] && grep -q "release tag kiteline-v9.8.7 does not match version 9.8.7" "$W/bp2.log" && [ ! -e "$W/out2/kiteline.rb" ] \
+  && ok "build-packages: tag != v<version> refused" || bad "tag mismatch (rc $rc): $(cat "$W/bp2.log")"
+grep -q "announcement_tag" .github/workflows/release-packages.yml && grep -q 'build-packages.sh dist-archives packages "$version" "$tag"' .github/workflows/release-packages.yml \
+  && ok "release-packages.yml passes the plan's announcement_tag" || bad "release-packages.yml tag"
+
+# tests/linux/systemd.sh under CI=true: no user manager or an existing unit is a failure, not a skip.
+mkdir -p "$W/sd/bin" "$W/sd/cfg/systemd/user"
+printf '#!/bin/sh
+echo Linux
+' > "$W/sd/bin/uname"; printf '#!/bin/sh
+exit "${FAKE_SYSTEMCTL_RC:-1}"
+' > "$W/sd/bin/systemctl"; chmod +x "$W/sd/bin/"*
+sd() { env -i PATH="$W/sd/bin:/usr/bin:/bin" HOME="$W/sd" "$@" bash tests/linux/systemd.sh >"$W/sd.log" 2>&1; }
+sd CI=true; rc=$?; [ $rc = 1 ] && grep -q "FAIL  systemd --user is not available" "$W/sd.log" && ok "systemd.sh: CI=true without systemd --user fails" || bad "systemd CI no manager (rc $rc): $(cat "$W/sd.log")"
+sd KL_SYSTEMD_HOST=1; rc=$?; [ $rc = 0 ] && grep -q "SKIP  systemd --user is not available" "$W/sd.log" && ok "systemd.sh: outside CI it skips" || bad "systemd host skip (rc $rc): $(cat "$W/sd.log")"
+touch "$W/sd/cfg/systemd/user/kiteline.service"
+sd CI=true FAKE_SYSTEMCTL_RC=0 XDG_CONFIG_HOME="$W/sd/cfg"; rc=$?; [ $rc = 1 ] && grep -q "FAIL  .*kiteline.service already exists" "$W/sd.log" && ok "systemd.sh: CI=true with an existing unit fails" || bad "systemd CI unit exists (rc $rc): $(cat "$W/sd.log")"
+sd KL_SYSTEMD_HOST=1 FAKE_SYSTEMCTL_RC=0 XDG_CONFIG_HOME="$W/sd/cfg"; rc=$?; [ $rc = 0 ] && grep -q "SKIP  .*already exists" "$W/sd.log" && ok "systemd.sh: existing unit outside CI skips" || bad "systemd host unit exists (rc $rc): $(cat "$W/sd.log")"
+
 rm "$W/rel/kiteline-x86_64-apple-darwin.tar.gz"
 if ! packaging/homebrew/gen-formula.sh 1.0.0 https://example.com "$W/rel" >/dev/null 2>"$W/gf.err" && grep -q missing "$W/gf.err"; then
   ok "formula generator refuses a missing archive"; else bad "formula without an archive: $(cat "$W/gf.err")"; fi

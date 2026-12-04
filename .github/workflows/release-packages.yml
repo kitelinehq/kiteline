@@ -19,7 +19,6 @@ jobs:
     timeout-minutes: 20
     env:
       PLAN: ${{ inputs.plan }}
-      NFPM_VERSION: v2.41.1
     steps:
       - uses: actions/checkout@v6
         with:
@@ -30,20 +29,25 @@ jobs:
           pattern: artifacts-build-local-*
           path: dist-archives/
           merge-multiple: true
-      - uses: actions/setup-go@v5
-        with:
-          go-version: stable
-          cache: false
-      - name: Install nfpm
+      - name: Install nfpm (pinned release, checksum verified)
+        env:
+          NFPM_VERSION: 2.41.1
+          # sha256 of nfpm_2.41.1_Linux_x86_64.tar.gz, from that release's checksums.txt
+          NFPM_SHA256: b3cf95aa6dabed836d09ad7f0c190a13c74c5b1304db60846f0f702ee407f430
         run: |
-          go install "github.com/goreleaser/nfpm/v2/cmd/nfpm@${NFPM_VERSION}"
-          nfpm --version
+          f="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/$f" "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/$f"
+          echo "$NFPM_SHA256  $RUNNER_TEMP/$f" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/nfpm" && tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP/nfpm" nfpm
+          echo "$RUNNER_TEMP/nfpm" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/nfpm/nfpm" --version
       - name: Build install.sh, Homebrew formula, .deb and .rpm
         run: |
           version=$(jq -r '.releases[0].app_version' <<<"$PLAN")
-          echo "version $version"
+          tag=$(jq -r '.announcement_tag' <<<"$PLAN")
+          echo "version $version, tag $tag"
           ls -l dist-archives/
-          packaging/build-packages.sh dist-archives packages "$version" "$GITHUB_REPOSITORY"
+          packaging/build-packages.sh dist-archives packages "$version" "$tag" "$GITHUB_REPOSITORY"
       - name: Check the packages
         run: |
           set -x

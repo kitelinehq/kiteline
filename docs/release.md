@@ -12,7 +12,7 @@ runners and attaches to the GitHub Release:
 | `kiteline-{aarch64,x86_64}-apple-darwin.tar.gz` | macOS, Apple silicon / Intel |
 | `kiteline-{aarch64,x86_64}-unknown-linux-musl.tar.gz` | Linux, static (any distro) |
 | `*.tar.gz.sha256`, `sha256.sum` | checksums (`sha256.sum` is what `install.sh` verifies against) |
-| `install.sh` | `install/install.sh` with `REPO` set to the building repository |
+| `install.sh` | `install/install.sh` with `DEFAULT_REPO` set to the building repository (`KITELINE_REPO` overrides) |
 | `kiteline.rb` | Homebrew formula (`packaging/homebrew/kiteline.rb.in`) |
 | `kiteline_<ver>_{amd64,arm64}.deb`, `kiteline-<ver>-1.{x86_64,aarch64}.rpm` | Linux packages (`packaging/nfpm.yaml`) |
 
@@ -20,8 +20,20 @@ Each archive holds `kiteline-<target>/{kl,kiteline,LICENSE,NOTICE,README.md}`. T
 `release-packages` job (`.github/workflows/release-packages.yml`, `packaging/build-packages.sh`), which works
 from the built archives, so every format ships the same bytes.
 
-`curl -fsSL https://kiteline.dev/install | sh` serves the release's `install.sh`. With no settings it downloads
-from `releases/latest/download/`, that is the newest release that is neither a draft nor a pre-release.
+`curl -fsSL https://kiteline.dev/install | sh` serves the release's `install.sh`. With no settings it follows
+`releases/latest` (the newest release that is neither a draft nor a pre-release) once to a tag, prints the
+repository and tag, and downloads both the archive and `sha256.sum` from `releases/download/<tag>/`, so a
+release published mid-install cannot mix files from two versions. The Release is created as a draft and only
+published once every asset is uploaded, so `latest` never points at a half-uploaded release.
+`KITELINE_REPO=owner/name` installs from another repository (default `kitelinehq/kiteline`).
+
+The installer stages `kl` and `kiteline` next to the installed copies, runs the new `kl --version` there, and
+only then renames both into place; if the new binary does not run, the old install is left as it was. Without
+`curl` it uses GNU `wget --https-only`; a `wget` without that option (busybox) is refused with "install curl".
+
+The Homebrew formula and package URLs use the plan's release tag; `build-packages.sh` stops if the tag is not
+`v<version>`. nfpm is installed from a pinned release tarball whose sha256 is checked; the packages job gets no
+secrets.
 
 ## Changing the pipeline
 
@@ -30,8 +42,10 @@ from `releases/latest/download/`, that is the newest release that is neither a d
 - `tests/e2e/release-config.sh` checks `dist plan` against the installer (archive names, contents,
   `sha256.sum`), the workflows, and the packaging scripts with a fake nfpm. `tests/e2e/install.sh` and
   `tests/e2e/upgrade.sh` test the installer against fake releases on 127.0.0.1.
-- CI (`ci.yml`, on tags and nightly) also builds the static Linux binary like dist does and runs the installer,
-  upgrade and real `systemd --user` tests with it.
+- CI (`ci.yml`, on dispatch, `v*` tags and nightly; macOS on `macos-15` and `macos-15-intel`) also builds the static Linux binary like dist does and runs the installer,
+  upgrade and real `systemd --user` tests with it. Under `CI=true`, `tests/linux/systemd.sh` fails (instead of
+  skipping) when there is no user manager or a unit already exists, and the job fails if the user D-Bus never
+  appears.
 
 ## Cut a release
 
@@ -55,7 +69,7 @@ from `releases/latest/download/`, that is the newest release that is neither a d
 Work in this order; each step is enough on its own to stop new installs of the bad version.
 
 1. **Yank the release**: on GitHub, edit the release and tick "Set as a pre-release" (or turn it back into a
-   draft). `releases/latest/download/` then serves the previous release again, so the install line installs
+   draft). `releases/latest` then points at the previous release again, so the install line installs
    the last good version at once. Do not delete the tag or the assets while people may still be downloading;
    delete only if the release is harmful (e.g. leaks a secret).
 2. **Hide the install line** if no earlier release is good: take the `curl ... | sh` line off kiteline.dev and
