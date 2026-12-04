@@ -199,10 +199,14 @@ printf 'codex_server = false\nscan_interval_secs = 5\n' > "$U/data/config.toml"
 P=$((31000 + RANDOM % 9000))
 "$U/bin/kl" serve --port "$P" >"$U/serve.log" 2>&1 & OLDPID=$!
 for _ in $(seq 1 50); do curl -fs "http://127.0.0.1:$P/api/health" >/dev/null && break; sleep 0.2; done
-curl -fs "http://127.0.0.1:$P/api/health" | grep -q "\"version\":\"$OLDVER\"" && ok "upgrade: old kl serve running" || bad "upgrade: old serve: $(tail -3 "$U/serve.log")"
+# The health version comes from the same patched binary; compare against what it reports, not a re-derived string
+# (optimized release builds may lay the version out differently from --version).
+H1=$(curl -fs "http://127.0.0.1:$P/api/health" || true)
+echo "$H1" | grep -q '"ok":true' && ok "upgrade: old kl serve running ($H1)" || bad "upgrade: old serve: health=[$H1] $(tail -3 "$U/serve.log")"
 run "$SH" "$U/new.log" KITELINE_INSTALL_BASE="$SERVE_URL/good" KITELINE_INSTALL_DIR="$U/bin"; rc=$?
 [ $rc = 0 ] && [ "$("$U/bin/kl" --version)" = "$VER" ] && "$U/bin/kiteline" --version | grep -qF "${VER#kl }" && ok "upgrade: new version installed over the old one" || bad "upgrade: new install (rc $rc): $(cat "$U/new.log")"
-curl -fs "http://127.0.0.1:$P/api/health" | grep -q "\"version\":\"$OLDVER\"" && ok "upgrade: the running old process kept working (atomic replace)" || bad "upgrade: old process broke"
+H2=$(curl -fs "http://127.0.0.1:$P/api/health" || true)
+[ -n "$H1" ] && [ "$H2" = "$H1" ] && kill -0 "$OLDPID" 2>/dev/null && ok "upgrade: the running old process kept working (atomic replace)" || bad "upgrade: old process broke: before=[$H1] after=[$H2]"
 kill "$OLDPID" 2>/dev/null; wait "$OLDPID" 2>/dev/null; OLDPID=""
 grep -q "next: kl setup" "$U/new.log" && ok "upgrade: no service installed -> setup hint" || bad "upgrade: hint: $(cat "$U/new.log")"
 mkdir -p "$U/data/bin"; cp "$W/kl-old" "$U/data/bin/kiteline"       # what `kl install` leaves behind

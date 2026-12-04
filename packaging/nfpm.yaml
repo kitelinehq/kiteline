@@ -8,7 +8,7 @@ version: ${VERSION}
 version_schema: semver
 section: utils
 priority: optional
-maintainer: Kiteline <hello@kiteline.dev>
+maintainer: Kiteline <dev@kiteline.dev>
 vendor: Kiteline
 homepage: https://kiteline.dev
 license: Apache-2.0
