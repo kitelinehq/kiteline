@@ -57,6 +57,39 @@ pub fn proc_info(pid: i32) -> Option<ProcInfo> {
     processes().into_iter().find(|p| p.pid == pid)
 }
 
+/// Does `pid` run in another PID or mount namespace than this process (on Linux: a container, or a
+/// sandbox like bwrap)? `None` when it can't be told: not Linux, or the `/proc/<pid>/ns` links are
+/// unreadable.
+pub fn other_namespace(pid: i32) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let link = |p: String| std::fs::read_link(p).ok();
+        let pairs: Vec<_> =
+            ["pid", "mnt"].iter().map(|ns| (link(format!("/proc/self/ns/{ns}")), link(format!("/proc/{pid}/ns/{ns}")))).collect();
+        return compare_namespaces(&pairs);
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// `(ours, theirs)` namespace links: any readable pair that differs → `Some(true)`; all readable pairs
+/// equal → `Some(false)`; none readable → `None` (unknown).
+pub fn compare_namespaces(pairs: &[(Option<std::path::PathBuf>, Option<std::path::PathBuf>)]) -> Option<bool> {
+    let mut known = None;
+    for (a, b) in pairs {
+        if let (Some(a), Some(b)) = (a, b) {
+            if a != b {
+                return Some(true);
+            }
+            known = Some(false);
+        }
+    }
+    known
+}
+
 /// Is `pid` alive (or alive but not ours)?
 pub fn pid_alive(pid: i32) -> bool {
     if pid <= 0 {
@@ -64,6 +97,23 @@ pub fn pid_alive(pid: i32) -> bool {
     }
     let r = unsafe { libc::kill(pid, 0) };
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(test)]
+mod ns_tests {
+    use std::path::PathBuf;
+
+    #[test]
+    fn namespaces_compare_and_unknown_is_not_different() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        assert_eq!(super::compare_namespaces(&[(p("pid:[1]"), p("pid:[1]")), (p("mnt:[2]"), p("mnt:[2]"))]), Some(false));
+        assert_eq!(super::compare_namespaces(&[(p("pid:[1]"), p("pid:[9]")), (p("mnt:[2]"), p("mnt:[2]"))]), Some(true));
+        assert_eq!(super::compare_namespaces(&[(p("pid:[1]"), None), (p("mnt:[2]"), p("mnt:[7]"))]), Some(true));
+        assert_eq!(super::compare_namespaces(&[(p("pid:[1]"), None), (None, p("mnt:[7]"))]), None, "unreadable: unknown");
+        assert_eq!(super::compare_namespaces(&[]), None);
+        // Our own process is never "in another namespace".
+        assert_ne!(super::other_namespace(std::process::id() as i32), Some(true));
+    }
 }
 
 #[cfg(test)]

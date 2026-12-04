@@ -91,7 +91,7 @@ pub fn shutdown() {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoSurface {
     NoTty,
-    /// Terminal without an injection API (GNOME Terminal, Ghostty, Alacritty, iTerm2 for now…).
+    /// Terminal without an injection API (GNOME Terminal, Ghostty, Alacritty, VS Code…).
     Unsupported,
 }
 
@@ -125,7 +125,7 @@ pub fn read(surface: &Surface, styled: bool) -> anyhow::Result<String> {
     }
 }
 
-/// Paste `text` as one message and submit it. `still_ok` runs right before Return (tmux) and must
+/// Paste `text` as one message and submit it. `still_ok` runs right before Return (tmux, iTerm2) and must
 /// re-check that the same agent is still in the foreground.
 pub fn paste_and_submit(surface: &Surface, text: &str, still_ok: &dyn Fn() -> bool) -> anyhow::Result<()> {
     let text = sanitize(text);

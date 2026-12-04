@@ -308,8 +308,12 @@ pub fn take_over(app: &App, s: &Session) -> Result<Value, Refused> {
         return Err(refuse(409, "not_running", "Can't find the agent process for this session."));
     };
     let p = kl_platform::proc_info(pid).filter(|p| p.start == start).ok_or_else(|| refuse(409, "gone", "The agent process has exited."))?;
-    if crate::send::remote_reason(&kl_platform::processes(), &p).is_some() {
-        return Err(refuse(409, "remote", "This session's terminal leads to another machine or a container; it can't be moved."));
+    if crate::send::remote_reason(&kl_platform::processes(), &p).is_some() || kl_platform::other_namespace(pid) == Some(true) {
+        return Err(refuse(
+            409,
+            "remote",
+            "One of the known remote clients (ssh, docker exec…) is in this session's terminal, or the agent runs in a container; it can't be moved.",
+        ));
     }
     if !p.tty.is_empty() && term::locate(&p.tty).is_ok() {
         return Err(refuse(409, "not_needed", "The phone can already type into this terminal."));
