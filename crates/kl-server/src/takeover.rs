@@ -243,14 +243,16 @@ fn tmux_args(session: &str, cwd: &Path, helper: &Path, env_file: &Path, program:
 /// Hidden `kl` subcommand that loads an environment file and becomes the agent.
 pub const ENV_HELPER: &str = "takeover-exec";
 
-/// `K=V` entries, NUL-separated, in a new `0600` file in the (0700) data folder.
-fn write_env_file(dir: &Path, env: &[String]) -> std::io::Result<PathBuf> {
+/// `K=V` entries, NUL-separated, in a new `0600` file in the (0700) data folder. Also used by
+/// `newsession` (values need not be UTF-8).
+pub(crate) fn write_env_file<S: AsRef<OsStr>>(dir: &Path, env: &[S]) -> std::io::Result<PathBuf> {
     use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
     let path = dir.join(format!("takeover-{:016x}.env", rand::random::<u64>()));
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
     for e in env {
-        f.write_all(e.as_bytes())?;
+        f.write_all(e.as_ref().as_bytes())?;
         f.write_all(b"\0")?;
     }
     f.sync_all()?;
@@ -288,7 +290,23 @@ pub fn exec_with_env_file(file: &Path, program: &OsStr, args: &[OsString]) -> st
         Ok(e) => e,
         Err(e) => return e,
     };
-    Command::new(program).args(args).env_clear().envs(env).exec()
+    Command::new(program).args(args).env_clear().envs(with_pane_vars(env, |k| std::env::var_os(k))).exec()
+}
+
+/// The saved environment plus what tmux set for this pane: `TMUX` and `TMUX_PANE` always (the saved
+/// environment never has them: [`drop_var`]), `TERM` when the saved environment has none.
+fn with_pane_vars(mut env: Vec<(OsString, OsString)>, own: impl Fn(&str) -> Option<OsString>) -> Vec<(OsString, OsString)> {
+    let has_term = env.iter().any(|(k, _)| k == "TERM");
+    for k in ["TMUX", "TMUX_PANE", "TERM"] {
+        if k == "TERM" && has_term {
+            continue;
+        }
+        env.retain(|(n, _)| n != k);
+        if let Some(v) = own(k) {
+            env.push((k.into(), v));
+        }
+    }
+    env
 }
 
 /// Blocking. Returns `{status: "moved", tmux, attach}`.
@@ -627,6 +645,22 @@ mod tests {
         assert!(!file.exists(), "deleted once read");
         let got: Vec<String> = got.iter().map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy())).collect();
         assert_eq!(got, env);
+    }
+
+    #[test]
+    fn the_panes_own_tmux_variables_are_kept() {
+        let own = |k: &str| match k {
+            "TMUX" => Some(OsString::from("/tmp/tmux-1/default,1,0")),
+            "TMUX_PANE" => Some(OsString::from("%3")),
+            "TERM" => Some(OsString::from("tmux-256color")),
+            _ => None,
+        };
+        let saved = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect::<Vec<_>>();
+        let got = with_pane_vars(saved(&[("HOME", "/h")]), own);
+        assert_eq!(got, saved(&[("HOME", "/h"), ("TMUX", "/tmp/tmux-1/default,1,0"), ("TMUX_PANE", "%3"), ("TERM", "tmux-256color")]));
+        let got = with_pane_vars(saved(&[("TERM", "xterm-256color"), ("TMUX", "stale")]), own);
+        assert_eq!(got, saved(&[("TERM", "xterm-256color"), ("TMUX", "/tmp/tmux-1/default,1,0"), ("TMUX_PANE", "%3")]));
+        assert_eq!(with_pane_vars(saved(&[("A", "1")]), |_| None), saved(&[("A", "1")]));
     }
 
     #[test]
