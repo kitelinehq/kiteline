@@ -37,21 +37,21 @@ async fn with_repo<T: Send + 'static>(
     id: &str,
     write: bool,
     f: impl FnOnce(Repo) -> Result<T, Fail> + Send + 'static,
-) -> Result<Result<T, Fail>, Response> {
-    let Some(s) = app.session(id) else { return Err(err(StatusCode::NOT_FOUND, "no such session")) };
+) -> Result<Result<T, Fail>, Box<Response>> {
+    let Some(s) = app.session(id) else { return Err(Box::new(err(StatusCode::NOT_FOUND, "no such session"))) };
     tokio::task::spawn_blocking(move || {
         let env = if write { git::env_for(s.pid, s.pid_start) } else { git::env_for(None, None) };
         Repo::open(&s.cwd, env).and_then(f)
     })
     .await
-    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "git task failed"))
+    .map_err(|_| Box::new(err(StatusCode::INTERNAL_SERVER_ERROR, "git task failed")))
 }
 
-fn reply<T: serde::Serialize>(r: Result<Result<T, Fail>, Response>) -> Response {
+fn reply<T: serde::Serialize>(r: Result<Result<T, Fail>, Box<Response>>) -> Response {
     match r {
         Ok(Ok(v)) => Json(v).into_response(),
         Ok(Err(f)) => fail(f),
-        Err(res) => res,
+        Err(res) => *res,
     }
 }
 
