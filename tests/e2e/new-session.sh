@@ -191,7 +191,14 @@ OUT=$(cd "$W/home/proj" && "$KL" new 'hello from kl new' 2>&1)
 grep -lq '"hello from kl new"' "$W"/home/.claude/projects/*/*.jsonl && ok "kl new: first message in the transcript" || bad "kl new transcript"
 OUT=$("$KL" new --folder "$W/outside" 2>&1) && bad "kl new outside home accepted: $OUT" || ok "kl new outside home refused: $OUT"
 OUT=$(cd "$W/home" && "$KL" new --agent codex --folder proj 'relative folder' 2>&1)
-[[ "$OUT" == *"Codex started in tmux session kl-new-codex-"* && "$OUT" == *"First message delivered."* ]] && ok "kl new --agent codex, relative folder" || bad "kl new codex: $OUT"
+# On a slow machine the arrival can be confirmed after kl new returns ("typed (not confirmed yet)"); then the
+# message must still reach the Codex transcript.
+if [[ "$OUT" == *"Codex started in tmux session kl-new-codex-"* && ( "$OUT" == *"First message delivered."* || "$OUT" == *"First message typed (not confirmed yet)."* ) ]]; then
+  for _ in $(seq 1 40); do grep -rlq '"relative folder"' "$HOME/.codex/sessions" 2>/dev/null && break; sleep 0.5; done
+  grep -rlq '"relative folder"' "$HOME/.codex/sessions" 2>/dev/null && ok "kl new --agent codex, relative folder: message reached the transcript" || bad "kl new codex: not in the transcript: $OUT"
+else
+  bad "kl new codex: $OUT"
+fi
 
 tmux kill-session -t "$NAME"; sleep 1.5
 c=$(code "/api/sessions/$ENC/send" '{"text":"gone","deliveryId":"new-e2e-0003"}')
