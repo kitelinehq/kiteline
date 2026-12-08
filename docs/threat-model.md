@@ -1,7 +1,7 @@
 # Kiteline threat model (v0.1)
 
 What Kiteline protects, from whom, how, and where it stops. Every mitigation below names the code that does it,
-as of the v0.1 branch; line numbers drift, the function names don't. Items marked **(not built)** are planned,
+as of the v0.1 branch; line numbers drift, the function names don't. Items marked **(not built)** are
 not present. Report problems as described in [SECURITY.md](../SECURITY.md).
 
 ## What Kiteline is, in one paragraph
@@ -167,4 +167,4 @@ permission you grant is up to the agent's own permission system.
   its name to `allowed_hosts`; the same for a renamed machine on the LAN listener.
 - **A known timing weakness in a crypto dependency** (`crypto-bigint` 0.5 under `p256`, used for Web Push) has no
   fixed release on that line; accepted until `p256` 0.14 ships (security-findings.md D1).
-- **Agent-to-agent messaging, automations and Kiteline Cloud do not exist yet**; their threats are not covered here.
+- **Kiteline has no agent-to-agent messaging, automations or hosted service**, so this model does not cover them.

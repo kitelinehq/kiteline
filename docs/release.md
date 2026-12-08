@@ -37,9 +37,6 @@ secrets.
 
 ## What is tested, and where
 
-No `v*` tag has been pushed yet: everything below was run as dry runs. The first tag is also the first run
-of `host` (create and publish the GitHub Release) and `announce`; watch it (see "Release day").
-
 Every Release run (a tag push, or a dry run) installs the real assets it just built before anything is
 published: `release.yml` only runs its `host` job (create and publish the GitHub Release) when the
 `custom-release-packages` job passed, and that job includes `.github/workflows/package-tests.yml`:
