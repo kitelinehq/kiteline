@@ -77,7 +77,6 @@ notifications), so pick one:
 | `kl status`, `kl doctor` | Is it running; what's wrong |
 | `kl hooks install [--settings FILE]`, `kl hooks uninstall`, `kl hooks` | Claude Code hooks: approvals on the phone, instant "arrived/done" (merges into `~/.claude/settings.json`, keeps a backup) |
 | `kl codex [args]` | Start Codex on Kiteline's shared Codex server, so the phone can send to it without typing |
-| `kl new [--agent claude\|codex] [--folder DIR] [message]` | Start an agent in a new tmux session, as **New session** on the phone does ([docs/new-session.md](docs/new-session.md)) |
 
 ### More details
 

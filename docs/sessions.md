@@ -16,9 +16,6 @@ desk or phone; if Kiteline is down the desk dialog works as normal and nothing i
 To see questions that Claude Code asks before it runs a command, run `kl hooks install` once. To send to Codex
 from the phone, start it with `kl codex`.
 
-To start a new Claude Code or Codex session from the phone (**New session** on the session list), see
-[new-session.md](new-session.md).
-
 ## Notifications
 
 In the app: Settings → Notifications → Turn on. The phone then gets a system notification when
