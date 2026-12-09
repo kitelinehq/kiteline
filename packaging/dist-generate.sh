@@ -8,7 +8,7 @@
 #  4. a dry run by hand: `workflow_dispatch` (or `workflow_call` from ci.yml) builds everything and runs the
 #     package install tests like a tag does, but never publishes (only a tag push publishes; input
 #     draft_release adds a throwaway DRAFT pre-release, deleted again, which creates no tag; skip_macos /
-#     arm64_optional relax the Homebrew tests, only by hand). Only a newer pull request run cancels the older
+#     arm64_optional relax the Homebrew tests by hand; a tag run leaves out macos-15 unless REQUIRE_ARM64). Only a newer pull request run cancels the older
 #     one; dry runs and tag runs never;
 #  5. the packages job (and its install tests) also waits for the global build, so it sees sha256.sum;
 #  6. least privilege: `contents: read` + `actions: read` (the install tests can fetch the artifacts of an
@@ -35,7 +35,7 @@ perl -pi -e 's#^(\s*)gh release create (.*) artifacts/\*$#$1gh release create $2
 # 4. Only a tag push publishes: `!github.event.pull_request` (also true for a dispatch) -> "the event is a push".
 n=$(grep -c '!github\.event\.pull_request' "$WF" || true); [ "$n" = 4 ] || die "expected 4 pull_request tests in $WF, found $n"
 perl -pi -e "s#!github\.event\.pull_request#github.event_name == 'push'#g" "$WF"
-perl -0pi -e 's#\non:\n  pull_request:\n#\non:\n  pull_request:\n  \# Dry run by hand (packaging/dist-generate.sh): builds and tests everything, never publishes.\n  workflow_dispatch:\n    inputs:\n      draft_release:\n        description: "Also upload the assets to a DRAFT pre-release, check it and delete it (creates no tag)"\n        type: boolean\n        default: false\n      skip_macos:\n        description: "Skip the Homebrew install tests (both macOS runners)"\n        type: boolean\n        default: false\n      arm64_optional:\n        description: "Do not fail when no macos-15 (arm64) runner picks up the Apple silicon Homebrew test"\n        type: boolean\n        default: false\n  \# The same dry run from ci.yml: Run workflow > release_dry_run (same input names).\n  workflow_call:\n#' "$WF"
+perl -0pi -e 's#\non:\n  pull_request:\n#\non:\n  pull_request:\n  \# Dry run by hand (packaging/dist-generate.sh): builds and tests everything, never publishes.\n  workflow_dispatch:\n    inputs:\n      draft_release:\n        description: "Also upload the assets to a DRAFT pre-release, check it and delete it (creates no tag)"\n        type: boolean\n        default: false\n      skip_macos:\n        description: "Skip the Homebrew install tests (both macOS runners)"\n        type: boolean\n        default: false\n      arm64_optional:\n        description: "Leave out the Apple silicon Homebrew test (macos-15; no arm64 runner is assigned)"\n        type: boolean\n        default: false\n  \# The same dry run from ci.yml: Run workflow > release_dry_run (same input names).\n  workflow_call:\n#' "$WF"
 # 6. Least privilege: read by default (actions: read lets the install tests fetch an earlier run's
 #    artifacts); contents: write only where a release is written: host, announce, and the packages call
 #    (its only writing job is the dry-run draft release, see release-packages.yml).

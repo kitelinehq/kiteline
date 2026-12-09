@@ -26,7 +26,7 @@ on:
         type: boolean
         default: false
       arm64_optional:
-        description: "Release dry run / package tests: do not fail when no macos-15 (arm64) runner picks up the Apple silicon test"
+        description: "Release dry run / package tests: leave out the Apple silicon Homebrew test (macos-15; no arm64 runner is assigned)"
         type: boolean
         default: false
       package_tests_run_id:

@@ -139,14 +139,15 @@ if command -v ruby >/dev/null 2>&1; then
     t = j["tests"]; dr = j["draft-release"]; st = dr["steps"]; run = st.map { |s| s["run"].to_s }.join("\n")
     del = st.last
     ok = t["uses"] == "./.github/workflows/package-tests.yml" && t["needs"] == "packages" &&
-      %w[skip_macos arm64_optional].all? { |k| t["with"][k] == "${{ github.event_name == \x27workflow_dispatch\x27 && github.event.inputs.#{k} == \x27true\x27 }}" } &&
+      t["with"]["skip_macos"] == "${{ github.event_name == \x27workflow_dispatch\x27 && github.event.inputs.skip_macos == \x27true\x27 }}" &&
+      t["with"]["arm64_optional"] == "${{ (github.event_name == \x27push\x27 && vars.REQUIRE_ARM64 != \x27true\x27) || (github.event_name == \x27workflow_dispatch\x27 && github.event.inputs.arm64_optional == \x27true\x27) }}" &&
       dr["if"] == "github.event_name == \x27workflow_dispatch\x27 && github.event.inputs.draft_release == \x27true\x27" &&
       dr["needs"] == "packages" && dr["permissions"] == { "contents" => "write" } &&
       run =~ /gh release create "\$tag" --draft --prerelease / && run !~ /--draft=false|gh release edit|git push|git tag / &&
       run.include?("sha256sum -c --strict sha256.sum") && run.include?("git/ref/tags/") &&
       del["if"].to_s.start_with?("always()") && del["run"].include?("gh release delete \"$TAG\" --yes")
     exit(ok ? 0 : 1)' \
-    && ok "release-packages.yml: install tests before the release (relaxed only by hand); draft pre-release only on a dry run, verified, always deleted, no tag" \
+    && ok "release-packages.yml: install tests before the release (skip_macos only by hand; the Apple silicon Homebrew test left out on a tag run unless REQUIRE_ARM64, or by hand); draft pre-release only on a dry run, verified, always deleted, no tag" \
     || bad "release-packages.yml tests/draft wiring"
   ruby -ryaml -e '
     d = YAML.load_file(".github/workflows/package-tests.yml"); on = d["on"] || d[true]; j = d["jobs"]
@@ -154,8 +155,8 @@ if command -v ruby >/dev/null 2>&1; then
     up = steps.select { |s| s["uses"].to_s.start_with?("actions/upload-artifact") }
     hb = j["homebrew"]
     ok = on["workflow_call"] && !on.key?("workflow_dispatch") && !d.key?("concurrency") &&
-      hb["strategy"]["matrix"]["os"].sort == %w[macos-15 macos-15-intel] && hb["if"].include?("skip_macos") &&
-      hb["continue-on-error"] == "${{ matrix.os == \x27macos-15\x27 && inputs.arm64_optional }}" &&
+      hb["strategy"]["matrix"]["os"] == "${{ fromJSON(inputs.arm64_optional && \x27[\"macos-15-intel\"]\x27 || \x27[\"macos-15-intel\",\"macos-15\"]\x27) }}" &&
+      hb["if"].include?("skip_macos") && !hb.key?("continue-on-error") &&
       j["deb"]["strategy"]["matrix"]["runner"].sort == %w[ubuntu-24.04-arm ubuntu-latest] &&
       j["rpm"]["strategy"]["matrix"]["runner"].sort == %w[ubuntu-24.04-arm ubuntu-latest] && j["rpm"]["container"] == "fedora:45" &&
       runs.include?("tests/packaging/assets.sh") && runs.include?("tests/packaging/linux-pkg.sh deb") &&
@@ -165,7 +166,7 @@ if command -v ruby >/dev/null 2>&1; then
       !runs.include?("${{") && j.all? { |_, x| x["timeout-minutes"] } &&
       !up.empty? && up.all? { |s| !s["with"]["name"].to_s.start_with?("artifacts-") }
     exit(ok ? 0 : 1)' \
-    && ok "package-tests.yml: assets, deb + rpm (x86_64, arm64, fedora:45), Homebrew (macos-15-intel, macos-15: optional only by hand); no expressions in run scripts; no workflow concurrency; uploads never named artifacts-*" \
+    && ok "package-tests.yml: assets, deb + rpm (x86_64, arm64, fedora:45), Homebrew (macos-15-intel, plus macos-15 unless arm64_optional); no expressions in run scripts; no workflow concurrency; uploads never named artifacts-*" \
     || bad "package-tests.yml layout"
   # One Rust toolchain everywhere: rust-toolchain.toml, installed before the first cargo/dist call of every job.
   ruby -ryaml -e '

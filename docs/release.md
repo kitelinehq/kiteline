@@ -49,7 +49,7 @@ published: `release.yml` only runs its `host` job (create and publish the GitHub
 | `tests / old-packages` | ubuntu-latest | the older .deb/.rpm for the upgrade tests: the same archives with kl's version record (`KITELINE_VERSION=<version>;`, `kl_core::VERSION_RECORD`) replaced by an older version of the same length, every record counted (`tests/packaging/make-old-release.sh`), packaged by `build-packages.sh` with the pinned nfpm |
 | `tests / deb` (2) | ubuntu-latest (amd64), ubuntu-24.04-arm (arm64) | `tests/packaging/linux-pkg.sh deb`: metadata (name, arch, the 4 files, owns `/usr/share/doc/kiteline`, Recommends tmux); `apt-get install ./kiteline_*.deb`; `/usr/bin/kl` and `kiteline --version`, mode 755; `kl doctor` fails before `kl setup`, passes after; `apt-get remove` removes every packaged file and the doc folder and prints the `kl uninstall` note; `dpkg -i` the older package, then `apt-get install` the new one over it (one package, new version, the "run `kl install` again" note, `kl doctor` still passes); `apt-get purge`: no file, no `/usr/share/doc/kiteline`, nothing registered |
 | `tests / rpm` (2) | `fedora:45` container on ubuntu-latest (x86_64) and ubuntu-24.04-arm (aarch64) | the same with `dnf install ./kiteline-*.rpm` / `dnf remove`, `dnf install` old + `dnf upgrade` new, `rpm -e`. The packages are not signed, and the rpm in current Fedora (45 when tested) refuses a plain `rpm -i`/`rpm -U` of them ("does not verify: no signature"); install with `dnf install ./kiteline-*.rpm`, which accepts a local file |
-| `tests / homebrew` (2) | macos-15-intel (`/usr/local`), macos-15 (Apple silicon, `/opt/homebrew`) | `tests/packaging/macos-archives.sh`: `lipo -archs` of both macOS archives (arm64 / x86_64), `codesign -v` of the cross-built Apple silicon binaries (ad hoc signature), and `--version` of the binaries of the runner's own CPU (so macos-15 runs the cross-built one). Then `tests/packaging/brew.sh`: the formula from `gen-formula.sh` with `file://` URLs to the built archives (the release's `kiteline.rb` must be the same formula with the release URLs), in a throwaway `brew tap-new` tap: `brew install`, `kl`/`kiteline --version`, caveats, valid code signature, `brew test`, `kl doctor` before/after `kl setup`; `brew uninstall` leaves no keg, opt, link or bin entry; install the older formula, `brew outdated`, `brew upgrade` (old keg cleaned up); uninstall, untap, nothing named kiteline left under the prefix or in the Homebrew cache; the release `install.sh` installs the same archive |
+| `tests / homebrew` (1–2) | macos-15-intel (`/usr/local`); macos-15 (Apple silicon, `/opt/homebrew`) unless left out (see below) | `tests/packaging/macos-archives.sh`: `lipo -archs` of both macOS archives (arm64 / x86_64), `codesign -v` of the cross-built Apple silicon binaries (ad hoc signature), and `--version` of the binaries of the runner's own CPU (so macos-15 runs the cross-built one). Then `tests/packaging/brew.sh`: the formula from `gen-formula.sh` with `file://` URLs to the built archives (the release's `kiteline.rb` must be the same formula with the release URLs), in a throwaway `brew tap-new` tap: `brew install`, `kl`/`kiteline --version`, caveats, valid code signature, `brew test`, `kl doctor` before/after `kl setup`; `brew uninstall` leaves no keg, opt, link or bin entry; install the older formula, `brew outdated`, `brew upgrade` (old keg cleaned up); uninstall, untap, nothing named kiteline left under the prefix or in the Homebrew cache; the release `install.sh` installs the same archive |
 | `draft-release` | ubuntu-latest | dry run with `draft_release` only: every asset uploaded to a DRAFT pre-release `<tag>-draft.<run id>`, downloaded back, compared byte for byte and against `sha256.sum`; checks that no tag was created; the draft is always deleted again at the end of the job |
 
 Every job has a `timeout-minutes`. On a tag run every test blocks the release; only a run by hand can relax
@@ -75,11 +75,11 @@ public); the job deletes it at the end, even when a check failed. If one is ever
 Once `release.yml` is on the default branch, Actions > Release > Run workflow does the same.
 
 Only `tests / homebrew (macos-15)` needs a `macos-15` arm64 runner (all builds run on Intel and Linux). When
-GitHub assigns none, it waits and is cancelled with "The job was not acquired by Runner" (observed: after about
-15 minutes), and the run fails, so nothing is published. On a run by hand, use **skip_macos** when no arm64
-runner is assigned (it skips both Homebrew jobs). **arm64_optional** marks the macos-15 job continue-on-error,
-but whether that also covers a job that never got a runner is unproven (in the one run with no runner, the
-run still ended "failure"). A tag run has no inputs, so there every test blocks.
+GitHub assigns none, the job stays queued and holds the whole run, so nothing would be published. GitHub
+assigns this repository no arm64 runner, so that job is left out of the matrix: on a run by hand with
+**arm64_optional**, and on a tag run unless the repository variable `REQUIRE_ARM64` is `true`. The Apple silicon
+archive is then only checked on Intel (`lipo -archs`, `codesign -v`), not run. **skip_macos** (by hand) skips
+both Homebrew jobs. Every job that runs blocks.
 
 To re-run only the install tests on an earlier run's artifacts (no rebuild): Actions > ci > Run workflow with
 **package_tests_run_id** = that run's ID (artifacts are kept 90 days).
@@ -110,8 +110,10 @@ The scripts change the machine (root packages, Homebrew), so they run in CI only
 ## Release day
 
 1. That morning, check that GitHub assigns macOS runners: run a dry run (above) on the release commit, or look
-   at the latest nightly `ci` run, and confirm `tests / homebrew (macos-15)` and `(macos-15-intel)` started
-   within minutes. If arm64 Macs are not being assigned, wait or move the release; do not tag into it.
+   at the latest nightly `ci` run, and confirm `tests / homebrew (macos-15-intel)` started within minutes.
+   GitHub assigns this repository no arm64 Mac (macos-15), so a tag run leaves out the Apple silicon Homebrew
+   test (the Apple silicon archive is still checked with `lipo` and `codesign` on macos-15-intel). Once arm64
+   Macs run again, set the repository variable `REQUIRE_ARM64` to `true` so that test blocks the release too.
 2. Push the tag (below). If the tag's Release run stalls or fails for an infrastructure reason (runner not
    acquired, network), open the run and use **Re-run failed jobs**: it reuses the same tag and the artifacts
    already built. Never delete, move or re-push a version tag; if the code itself is wrong, fix it and release

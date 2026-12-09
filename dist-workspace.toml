@@ -33,7 +33,8 @@ allow-dirty = ["ci"]
 
 # Build the Apple silicon archive on the Intel macOS runner (cross-compiled; the linker signs it ad hoc), so a
 # tag run never waits for a macos-15 arm64 runner, which GitHub does not always assign.
-# package-tests.yml checks it (lipo -archs, codesign -v) on Intel and installs it with Homebrew on macos-15.
+# package-tests.yml checks it (lipo -archs, codesign -v) on Intel, and installs it with Homebrew on macos-15 when that
+# job runs (left out on a tag run unless REQUIRE_ARM64 is set).
 [dist.github-custom-runners]
 aarch64-apple-darwin = "macos-15-intel"
 

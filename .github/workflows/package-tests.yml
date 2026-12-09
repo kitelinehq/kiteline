@@ -6,13 +6,14 @@
 #   deb           - Ubuntu x86_64 and arm64: apt/dpkg install, upgrade over an older package, remove, purge
 #   rpm           - Fedora 45 (container) x86_64 and arm64: dnf/rpm, the same  (tests/packaging/linux-pkg.sh)
 #   homebrew      - macos-15-intel and macos-15 (Apple silicon): the macOS archives (the Apple silicon one is
-#                   cross-built on Intel: lipo -archs, codesign -v, and run on macos-15), then a local tap:
+#                   cross-built on Intel: lipo -archs, codesign -v; run on macos-15 when that job runs), then a local tap:
 #                   brew install, test, kl doctor, upgrade from an older formula, uninstall, nothing left
 #                   (tests/packaging/macos-archives.sh, tests/packaging/brew.sh)
 # Runs inside every Release run (release-packages.yml, before anything is published), or by hand on the
 # artifacts of an earlier Release run (ci.yml: Run workflow > package_tests_run_id).
-# Inputs (by hand only; a tag run always runs everything, all blocking): skip_macos skips the Homebrew jobs;
-# arm64_optional lets the macos-15 job fail (e.g. GitHub assigns no arm64 runner) without failing the run.
+# Inputs: skip_macos (by hand only) skips the Homebrew jobs; arm64_optional leaves out the macos-15 job (by hand,
+# or on a tag run unless the repository variable REQUIRE_ARM64 is 'true': GitHub assigns no arm64 runner).
+# Every job that runs blocks.
 name: package-tests
 
 on:

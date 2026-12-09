@@ -58,7 +58,7 @@ on:
         type: boolean
         default: false
       arm64_optional:
-        description: "Do not fail when no macos-15 (arm64) runner picks up the Apple silicon Homebrew test"
+        description: "Leave out the Apple silicon Homebrew test (macos-15; no arm64 runner is assigned)"
         type: boolean
         default: false
   # The same dry run from ci.yml: Run workflow > release_dry_run (same input names).
