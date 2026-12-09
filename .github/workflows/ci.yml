@@ -276,13 +276,13 @@ jobs:
     env:
       V: ${{ inputs.release_check }}
     steps:
-      - name: Download the .deb from the release, check sha256.sum, apt install
+      - name: Download the .deb from the release, check its .sha256, apt install
         run: |
           set -eu
           base=https://github.com/kitelinehq/kiteline/releases/download/v$V
           f=kiteline_${V}_${{ matrix.arch }}.deb
-          curl -fsSLO "$base/$f"; curl -fsSLO "$base/sha256.sum"
-          grep " \*\?$f\$" sha256.sum | sha256sum -c -
+          curl -fsSLO "$base/$f"; curl -fsSLO "$base/$f.sha256"
+          sha256sum -c "$f.sha256"
           sudo apt-get install -y -qq "./$f"
           got=$(kl --version); echo "$got"
           [ "$got" = "kl $V" ]
@@ -296,13 +296,13 @@ jobs:
     env:
       V: ${{ inputs.release_check }}
     steps:
-      - name: Download the .rpm from the release, check sha256.sum, dnf install
+      - name: Download the .rpm from the release, check its .sha256, dnf install
         run: |
           set -eu
           base=https://github.com/kitelinehq/kiteline/releases/download/v$V
           f=kiteline-$V-1.x86_64.rpm
-          curl -fsSLO "$base/$f"; curl -fsSLO "$base/sha256.sum"
-          grep " \*\?$f\$" sha256.sum | sha256sum -c -
+          curl -fsSLO "$base/$f"; curl -fsSLO "$base/$f.sha256"
+          sha256sum -c "$f.sha256"
           dnf install -y -q "./$f"
           got=$(kl --version); echo "$got"
           [ "$got" = "kl $V" ]
