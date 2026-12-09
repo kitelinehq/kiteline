@@ -33,6 +33,14 @@ on:
         description: "Only the package install tests, on the artifacts of this earlier run (run ID)"
         type: string
         default: ""
+      release_check:
+        description: "Only: install the PUBLISHED release as a logged-out user (curl, Homebrew tap, .deb, .rpm)"
+        type: string
+        default: ""
+      install_url:
+        description: "With release_check: the install script URL for the curl test"
+        type: string
+        default: "https://github.com/kitelinehq/kiteline/releases/latest/download/install.sh"
   schedule:
     - cron: '23 3 * * *'
 
@@ -46,6 +54,7 @@ concurrency:
 
 jobs:
   linux:
+    if: inputs.release_check == ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -96,7 +105,7 @@ jobs:
           grep -v -e '^#' -e '^$' tests/e2e/MODEL_FREE | while read -r t; do echo "::group::$t"; "tests/e2e/$t.sh"; echo "::endgroup::"; done
 
   macos:
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/')
+    if: inputs.release_check == '' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/'))
     strategy:
       fail-fast: false
       matrix:
@@ -144,7 +153,7 @@ jobs:
   # The binary users download: static musl, profile dist (what cargo-dist builds), through install/install.sh
   # from a local fake release, then the real systemd --user service: install, crash restart, upgrade, uninstall.
   linux-release-binary:
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/')
+    if: inputs.release_check == '' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
@@ -184,7 +193,7 @@ jobs:
           KL="$PWD/target/$TARGET/dist/kl" tests/linux/systemd.sh
 
   release-config:
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/')
+    if: inputs.release_check == '' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -214,3 +223,87 @@ jobs:
       run_id: ${{ inputs.package_tests_run_id }}
       skip_macos: ${{ inputs.skip_macos }}
       arm64_optional: ${{ inputs.arm64_optional }}
+
+  # release_check=<version> (e.g. 0.1.0): install the published release with no GitHub sign-in, as a user would.
+  release-check-curl:
+    if: github.event_name == 'workflow_dispatch' && inputs.release_check != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      V: ${{ inputs.release_check }}
+      URL: ${{ inputs.install_url }}
+    steps:
+      - name: curl | sh, then kl --version
+        run: |
+          set -eu
+          echo "install script: $URL"
+          curl -fsSL "$URL" | sh
+          got=$("$HOME/.local/bin/kl" --version); echo "$got"
+          [ "$got" = "kl $V" ]
+          "$HOME/.local/bin/kiteline" --version
+
+  release-check-brew:
+    if: github.event_name == 'workflow_dispatch' && inputs.release_check != ''
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    env:
+      V: ${{ inputs.release_check }}
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - name: brew install kitelinehq/tap/kiteline
+        run: |
+          set -eu
+          brew install kitelinehq/tap/kiteline
+          got=$(kl --version); echo "$got"
+          [ "$got" = "kl $V" ]
+          brew info kitelinehq/tap/kiteline | head -3
+          brew uninstall kiteline
+
+  release-check-deb:
+    if: github.event_name == 'workflow_dispatch' && inputs.release_check != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      V: ${{ inputs.release_check }}
+    steps:
+      - name: Download the .deb from the release, check sha256.sum, apt install
+        run: |
+          set -eu
+          base=https://github.com/kitelinehq/kiteline/releases/download/v$V
+          f=kiteline_${V}_${{ matrix.arch }}.deb
+          curl -fsSLO "$base/$f"; curl -fsSLO "$base/sha256.sum"
+          grep " \*\?$f\$" sha256.sum | sha256sum -c -
+          sudo apt-get install -y -qq "./$f"
+          got=$(kl --version); echo "$got"
+          [ "$got" = "kl $V" ]
+          sudo apt-get remove -y -qq kiteline
+
+  release-check-rpm:
+    if: github.event_name == 'workflow_dispatch' && inputs.release_check != ''
+    runs-on: ubuntu-latest
+    container: fedora:45
+    timeout-minutes: 10
+    env:
+      V: ${{ inputs.release_check }}
+    steps:
+      - name: Download the .rpm from the release, check sha256.sum, dnf install
+        run: |
+          set -eu
+          base=https://github.com/kitelinehq/kiteline/releases/download/v$V
+          f=kiteline-$V-1.x86_64.rpm
+          curl -fsSLO "$base/$f"; curl -fsSLO "$base/sha256.sum"
+          grep " \*\?$f\$" sha256.sum | sha256sum -c -
+          dnf install -y -q "./$f"
+          got=$(kl --version); echo "$got"
+          [ "$got" = "kl $V" ]
+          dnf remove -y -q kiteline
