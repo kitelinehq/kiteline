@@ -60,7 +60,10 @@ jobs:
           path: packages/*
 
   # Install / upgrade / remove tests of every format, from the assets built above. On a tag run every test
-  # blocks the release; the skip_macos / arm64_optional inputs exist only on a run by hand (dry run).
+  # blocks the release, except the Apple silicon Homebrew test: GitHub assigns no arm64 macOS runner to this
+  # repository, so a tag run leaves it out unless the repository variable REQUIRE_ARM64 is 'true'. The
+  # Apple silicon archive is still cross-built and checked (lipo, codesign) on macos-15-intel. skip_macos and
+  # arm64_optional by hand exist only on a dry run.
   tests:
     needs: packages
     permissions:
@@ -69,7 +72,7 @@ jobs:
     uses: ./.github/workflows/package-tests.yml
     with:
       skip_macos: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.skip_macos == 'true' }}
-      arm64_optional: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.arm64_optional == 'true' }}
+      arm64_optional: ${{ (github.event_name == 'push' && vars.REQUIRE_ARM64 != 'true') || (github.event_name == 'workflow_dispatch' && github.event.inputs.arm64_optional == 'true') }}
 
   # Dry run only (in parallel with the tests): upload every asset to a DRAFT pre-release named
   # <tag>-draft.<run id> (a draft creates no tag and is not public), download them back, check them against

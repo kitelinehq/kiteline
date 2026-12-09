@@ -159,11 +159,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-15-intel: Intel (/usr/local). macos-15: Apple silicon (/opt/homebrew).
-        os: [macos-15-intel, macos-15]
+        # macos-15-intel: Intel (/usr/local). macos-15: Apple silicon (/opt/homebrew). With arm64_optional the
+        # Apple silicon job is left out: a job no runner picks up stays queued and would hold the whole run.
+        os: ${{ fromJSON(inputs.arm64_optional && '["macos-15-intel"]' || '["macos-15-intel","macos-15"]') }}
     runs-on: ${{ matrix.os }}
-    # Blocking, except the Apple silicon job when arm64_optional is set by hand.
-    continue-on-error: ${{ matrix.os == 'macos-15' && inputs.arm64_optional }}
+    # Every job in the matrix blocks.
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
