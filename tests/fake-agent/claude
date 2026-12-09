@@ -4,11 +4,13 @@
 // - a TUI prompt line "❯ " + NBSP + dim placeholder; bracketed paste on
 // - each submitted message is appended to ~/.claude/projects/<slug>/<id>.jsonl, then an assistant
 //   reply "echo: <first line>" after a short "busy" phase.
+// - startup.js: environment dump and the folder-trust menu
 // HOME decides where files go (point it at a temp dir).
 'use strict';
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { dumpEnv, trustMenu } = require('./startup.js');
 
 const home = process.env.HOME;
 const cwd = process.cwd();
@@ -31,6 +33,7 @@ let input = '';
 let lines = ri > 0 ? ['(resumed ' + sid.slice(0, 8) + ')'] : [];
 const out = s => process.stdout.write(s);
 function draw() {
+  if (trust) return trust.draw(out);
   out('\x1b[2J\x1b[H');
   out(' fake Claude Code (Kiteline test agent)\n\n');
   for (const l of lines.slice(-15)) out(l + '\n');
@@ -58,6 +61,8 @@ function submit(text) {
 // No process.title: on macOS renaming the process wipes its readable environment (take-over needs it).
 // Kiteline still recognises it: `node …/claude` matches by the script name.
 setStatus('idle');
+dumpEnv();
+let trust = trustMenu(cwd, '❯');
 const cleanup = () => { try { fs.unlinkSync(record); } catch { /* gone */ } process.stdout.write('\x1b[?2004l'); };
 process.on('exit', cleanup);
 process.on('SIGTERM', () => process.exit(0));
@@ -69,6 +74,13 @@ draw();
 let pasting = false;
 let buf = '';
 process.stdin.on('data', d => {
+  if (trust) {
+    const a = trust.key(d.toString('utf8'));
+    if (a === 'no') process.exit(0);
+    if (a === 'yes') trust = null;
+    draw();
+    return;
+  }
   buf += d.toString('utf8');
   while (buf.length) {
     if (buf.startsWith('\x1b[200~')) { pasting = true; buf = buf.slice(6); continue; }

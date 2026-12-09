@@ -908,7 +908,7 @@ pub async fn subscribe(State(app): State<AppState>, Authed(me): Authed, body: By
     }
     // One mutation, under the devices lock. The same browser signed in again as a new device: the endpoint moves
     // to the device that PUT it last (one subscription, one notification per phone).
-    let found = app.auth.lock().unwrap().mutate(|ds| {
+    let saved = app.auth.lock().unwrap().mutate(|ds| {
         for d in ds.iter_mut().filter(|d| d.id != me.id) {
             if d.push.as_ref().is_some_and(|p| p.endpoint == b.endpoint) {
                 d.push = None;
@@ -919,6 +919,7 @@ pub async fn subscribe(State(app): State<AppState>, Authed(me): Authed, body: By
         d.push = Some(PushSub { endpoint: b.endpoint.clone(), p256dh, auth: secret, created_at: Utc::now(), show_details, finished });
         true
     });
+    let Ok(found) = saved else { return err(StatusCode::SERVICE_UNAVAILABLE, "couldn't save the subscription on the computer; try again") };
     if !found {
         return err(StatusCode::UNAUTHORIZED, "sign in first");
     }

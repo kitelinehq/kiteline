@@ -34,7 +34,7 @@ fn env() -> Env {
         json!({"type":"assistant","sessionId":"abc","timestamp":"2026-11-05T10:00:05Z","message":{"role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"All **green** now."}]}}),
     ];
     fs::write(project.join("abc.jsonl"), rows.iter().map(|r| r.to_string() + "\n").collect::<String>()).unwrap();
-    let config = Config { history_days: 0, ..Config::default() };
+    let config = Config { history_days: 0, allowed_hosts: vec!["kl.test".into()], ..Config::default() };
     let mut app = App::new(paths.clone(), config);
     {
         let a = Arc::get_mut(&mut app).unwrap();
@@ -45,8 +45,11 @@ fn env() -> Env {
     Env { _dir: dir, files: AuthFiles::new(&paths), app, home }
 }
 
+/// The router a request from `peer` reaches: only loopback can reach the plain-HTTP listener; everything
+/// else arrives on the LAN HTTPS one.
 fn svc(app: &Arc<App>, peer: &str) -> Router {
-    router(app.clone(), false).layer(MockConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+    let peer = peer.parse::<SocketAddr>().unwrap();
+    router(app.clone(), !peer.ip().is_loopback()).layer(MockConnectInfo(peer))
 }
 
 async fn call(r: &Router, req: Request<Body>) -> (StatusCode, axum::http::HeaderMap, Value) {
@@ -181,7 +184,8 @@ async fn pair_code_alone_refused_when_disabled() {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::with(dir.path().join("data"), dir.path());
     paths.ensure().unwrap();
-    let mut app = App::new(paths.clone(), Config { pair_without_password: false, ..Config::default() });
+    let mut app =
+        App::new(paths.clone(), Config { pair_without_password: false, allowed_hosts: vec!["kl.test".into()], ..Config::default() });
     Arc::get_mut(&mut app).unwrap().probe_processes = false;
     let files = AuthFiles::new(&paths);
     files.set_password("correct horse").unwrap();
@@ -211,6 +215,82 @@ async fn cross_origin_and_headers() {
     assert_eq!(h.get(header::CACHE_CONTROL).unwrap(), "no-store");
     let (s, _, _) = call(&r, get("/../../etc/passwd", None)).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+/// Every state-changing route refuses a missing, `null` or foreign Origin, even with a valid approved
+/// cookie, from loopback and from the network; the same request with the right Origin gets through.
+#[tokio::test]
+async fn strict_origin_on_every_state_changing_route() {
+    let e = env();
+    e.files.set_password("correct horse").unwrap();
+    let code = e.files.new_pair_code().unwrap();
+    let net = svc(&e.app, "203.0.113.40:4000");
+    let (s, h, _) = call(&net, post("/api/auth", json!({"password":"correct horse","pairCode":code}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let c = cookie_from(&h);
+    let routes = [
+        ("POST", "/api/auth"),
+        ("POST", "/api/sessions/claude:abc/send"),
+        ("POST", "/api/sessions/claude:abc/key"),
+        ("POST", "/api/sessions/claude:abc/takeover"),
+        ("POST", "/api/approvals/x"),
+        ("PUT", "/api/push/subscription"),
+        ("DELETE", "/api/push/subscription"),
+        ("PUT", "/api/push/settings"),
+        ("POST", "/api/push/test"),
+        ("POST", "/api/presence"),
+        ("POST", "/"),
+        ("PATCH", "/api/sessions"),
+        ("POST", "/api/auth/logout"), // last: it signs the cookie out
+    ];
+    let mk = |m: &str, p: &str, origin: Option<&str>, site: Option<&str>| {
+        let mut b = Request::builder()
+            .method(m)
+            .uri(p)
+            .header(header::HOST, "kl.test")
+            .header(header::COOKIE, format!("kl_session={c}"))
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(o) = origin {
+            b = b.header(header::ORIGIN, o);
+        }
+        if let Some(s) = site {
+            b = b.header("sec-fetch-site", s);
+        }
+        b.body(Body::from("{}")).unwrap()
+    };
+    for peer in ["127.0.0.1:4000", "203.0.113.40:4000"] {
+        let r = svc(&e.app, peer);
+        for (m, p) in routes {
+            for (origin, site) in [
+                (None, None),
+                (None, Some("same-origin")),
+                (None, Some("none")),
+                (Some("null"), None),
+                (Some("https://evil.example"), None),
+                (Some("https://kl.test.evil.example"), None),
+                (Some("https://evil.example/https://kl.test"), None),
+                (Some("https://kl.test/"), None),
+                (Some("https://user@kl.test"), None),
+                (Some("ftp://kl.test"), None),
+                (Some("kl.test"), None),
+                (Some(""), None),
+            ] {
+                let (s, _, b) = call(&r, mk(m, p, origin, site)).await;
+                assert_eq!(s, StatusCode::FORBIDDEN, "{peer} {m} {p} origin={origin:?} sec-fetch-site={site:?}: {b}");
+            }
+        }
+    }
+    // Same origin passes the check (whatever the handler then says).
+    let r = svc(&e.app, "203.0.113.40:4000");
+    for (m, p) in routes {
+        let (s, _, b) = call(&r, mk(m, p, Some("https://kl.test"), None)).await;
+        assert!(b.get("error").and_then(Value::as_str).is_none_or(|e| !e.contains("refused")), "{m} {p}: {s} {b}");
+    }
+    // Reads: no Origin is fine (navigations, health checks); a foreign one is not.
+    let mut req = get("/api/sessions", None);
+    req.headers_mut().insert(header::ORIGIN, "null".parse().unwrap());
+    assert_eq!(call(&r, req).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&r, get("/api/health", None)).await.0, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -269,20 +349,50 @@ async fn rate_limit_kicks_in() {
     assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
 }
 
+/// A local process can't dodge the per-IP limit by inventing X-Forwarded-For: forwarded addresses count
+/// only through a recognised proxy name (Tailscale, the tunnel, `allowed_hosts`).
+#[tokio::test]
+async fn forged_forwarded_for_does_not_dodge_the_rate_limit() {
+    let e = env();
+    e.files.set_password("correct horse").unwrap();
+    let r = svc(&e.app, "127.0.0.1:5000");
+    let attempt = |i: usize, host: &str| {
+        let mut req = post("/api/auth", json!({"password":"wrong horse"}));
+        let h = req.headers_mut();
+        h.insert(header::HOST, host.parse().unwrap());
+        let origin = if host == "kl.test" { "https://kl.test".to_string() } else { format!("http://{host}") };
+        h.insert(header::ORIGIN, origin.parse().unwrap());
+        h.insert("x-forwarded-for", format!("198.51.100.{i}").parse().unwrap());
+        if host == "kl.test" {
+            h.insert("x-forwarded-proto", "https".parse().unwrap());
+        }
+        req
+    };
+    let mut last = StatusCode::OK;
+    for i in 0..9 {
+        last = call(&r, attempt(i, "127.0.0.1:4390")).await.0;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS, "keyed by the socket address, not the forged header");
+    // Through a recognised proxy name each forwarded address has its own budget.
+    let (s, _, _) = call(&r, attempt(50, "kl.test")).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
 #[tokio::test]
 async fn proxy_that_rewrites_host_is_accepted_only_from_loopback() {
     let e = env();
-    let mk = || {
+    let mk = |host: &str| {
         let mut req = post("/api/auth", json!({"password":"x"}));
         let h = req.headers_mut();
-        h.insert(header::HOST, "127.0.0.1:4390".parse().unwrap());
+        h.insert(header::HOST, host.parse().unwrap());
         h.insert(header::ORIGIN, "https://box.tailnet.ts.net".parse().unwrap());
         h.insert("x-forwarded-host", "box.tailnet.ts.net".parse().unwrap());
+        h.insert("x-forwarded-proto", "https".parse().unwrap());
         req
     };
-    let (s, _, _) = call(&svc(&e.app, "127.0.0.1:5000"), mk()).await;
+    let (s, _, _) = call(&svc(&e.app, "127.0.0.1:5000"), mk("127.0.0.1:4390")).await;
     assert_ne!(s, StatusCode::FORBIDDEN, "local proxy with X-Forwarded-Host passes the origin check");
-    let (s, _, _) = call(&svc(&e.app, "203.0.113.1:5000"), mk()).await;
+    let (s, _, _) = call(&svc(&e.app, "203.0.113.1:5000"), mk("127.0.0.1:4391")).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "X-Forwarded-Host from the network is ignored");
 }
 

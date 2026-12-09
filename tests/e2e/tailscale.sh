@@ -103,6 +103,10 @@ COOKIE=$(printf '%s' "$CK" | sed -E 's/^[Ss]et-[Cc]ookie: ([^;]*);.*/\1/')
   && ok "other origins refused" || bad "cross-origin"
 [ "$(ts -o /dev/null -w '%{http_code}' -H 'Origin: https://other-mac.tail1234.ts.net' -H 'Content-Type: application/json' -d '{}' "$B/api/auth/logout")" = 403 ] \
   && ok "another machine on the same tailnet refused as an origin" || bad "same-tailnet other origin"
+[ "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: rebound.example:$PORT" "$B/api/health")" = 421 ] \
+  && ok "unknown Host (DNS rebinding) refused with 421" || bad "unknown Host accepted"
+[ "$(ts -o /dev/null -w '%{http_code}' -H "Origin: http://$TS_HOST" -H 'Content-Type: application/json' -d '{}' "$B/api/auth/logout")" = 403 ] \
+  && ok "http:// Origin for the https ts.net address refused" || bad "http Origin via Tailscale"
 "$KL" devices | grep -q "100.101.102.103" && ok "device's address is the tailnet IP (X-Forwarded-For)" || bad "devices: $("$KL" devices)"
 for p in / /sw.js /manifest.webmanifest /app.js; do
   c=$(ts -o /dev/null -w '%{http_code}' "$B$p"); [ "$c" = 200 ] || bad "$p via ts.net Host: $c"
@@ -120,6 +124,8 @@ for _ in $(seq 1 50); do curl -s "$B/api/health" >/dev/null && break; sleep 0.2;
 # Plain `kl serve` (Serve still configured in tailscaled): `kl pair` still finds the ts.net address.
 stop; FAKE_TS_SCENARIO=ok "$KL" serve --port $PORT > "$W/serve3.log" 2>&1 & KLPID=$!
 for _ in $(seq 1 50); do curl -s "$B/api/health" >/dev/null && break; sleep 0.2; done
+for _ in $(seq 1 50); do grep -q "accepting requests for host $TS_HOST" "$W/serve3.log" && break; sleep 0.2; done
+[ "$(ts -o /dev/null -w '%{http_code}' "$B/api/sessions")" = 200 ] && ok "plain kl serve accepts the ts.net Host of an existing Serve" || bad "ts.net Host after plain serve: $(tail -3 "$W/serve3.log")"
 P2=$(FAKE_TS_SCENARIO=ok "$KL" pair); [[ "$P2" == *"$TS_URL/#pair="* ]] && ok "kl pair finds an active Tailscale Serve by itself" || bad "pair detect: $P2"
 P3=$(FAKE_TS_SCENARIO=logged_out "$KL" pair 2>&1); [[ "$P3" == *"http://localhost:$PORT/#pair="* ]] && ok "kl pair falls back to localhost when Tailscale is logged out (Serve still configured)" || bad "pair fallback: $P3"
 # A stale address in the runtime file is not used: `kl serve --tailscale` running, then Tailscale logged out.

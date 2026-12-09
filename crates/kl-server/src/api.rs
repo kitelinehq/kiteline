@@ -18,7 +18,7 @@ use tokio_stream::{Stream, StreamExt};
 
 use crate::auth::{Device, DeviceStatus, SignIn, COOKIE, SESSION_DAYS};
 use crate::hooks::Decision;
-use crate::security::{client_ip, is_https, peer_of, Https};
+use crate::security::{client_ip, is_https, peer_of, Https, Proxied};
 use crate::state::{version_of, App};
 
 pub type AppState = Arc<App>;
@@ -46,7 +46,7 @@ impl FromRequestParts<AppState> for Authed {
     type Rejection = Response;
     async fn from_request_parts(parts: &mut Parts, app: &AppState) -> Result<Self, Self::Rejection> {
         let peer = peer_of(parts.extensions.get::<ConnectInfo<SocketAddr>>());
-        let ip = client_ip(&peer, &parts.headers);
+        let ip = client_ip(&peer, &parts.headers, parts.extensions.get::<Proxied>().copied().unwrap_or_default());
         let cookie = cookie_value(&parts.headers).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "sign in first"))?;
         let device = app.auth.lock().unwrap().device(&cookie, &ip).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "sign in first"))?;
         if device.status != DeviceStatus::Approved {
@@ -60,8 +60,13 @@ pub async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "version": kl_core::VERSION }))
 }
 
-pub async fn auth_status(State(app): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Json<Value> {
-    let ip = client_ip(&peer, &headers);
+pub async fn auth_status(
+    State(app): State<AppState>,
+    proxied: Option<Extension<Proxied>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    let ip = client_ip(&peer, &headers, proxied.map(|e| e.0).unwrap_or_default());
     let mut auth = app.auth.lock().unwrap();
     let device = cookie_value(&headers).and_then(|c| auth.device(&c, &ip));
     Json(json!({
@@ -85,11 +90,12 @@ pub struct SignInBody {
 pub async fn sign_in(
     State(app): State<AppState>,
     Extension(https): Extension<Https>,
+    proxied: Option<Extension<Proxied>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<SignInBody>,
 ) -> Response {
-    let ip = client_ip(&peer, &headers);
+    let ip = client_ip(&peer, &headers, proxied.map(|e| e.0).unwrap_or_default());
     if body.password.len() > 1024 {
         return err(StatusCode::BAD_REQUEST, "password too long");
     }
@@ -131,6 +137,7 @@ pub async fn sign_in(
         }
         Ok(SignIn::NoPassword) => err(StatusCode::CONFLICT, "no password yet: run `kl setup` on the computer"),
         Ok(SignIn::RateLimited) => err(StatusCode::TOO_MANY_REQUESTS, "too many attempts, wait a minute"),
+        Ok(SignIn::Unavailable) => err(StatusCode::SERVICE_UNAVAILABLE, "couldn't save this device on the computer; try again"),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "sign-in failed"),
     }
 }
@@ -150,10 +157,11 @@ fn device_name(headers: &HeaderMap) -> String {
 pub async fn sign_out(
     State(app): State<AppState>,
     Extension(https): Extension<Https>,
+    proxied: Option<Extension<Proxied>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let ip = client_ip(&peer, &headers);
+    let ip = client_ip(&peer, &headers, proxied.map(|e| e.0).unwrap_or_default());
     let mut auth = app.auth.lock().unwrap();
     if let Some(d) = cookie_value(&headers).and_then(|c| auth.device(&c, &ip)) {
         auth.sign_out(&d.id); // the push subscription lives on the device record and goes with it
@@ -204,7 +212,7 @@ pub async fn devices(State(app): State<AppState>, Authed(me): Authed) -> Json<Va
         .unwrap()
         .devices()
         .into_iter()
-        .map(|d| json!({ "id": d.id, "name": d.name, "status": d.status, "lastSeenAt": d.last_seen_at, "createdAt": d.created_at, "current": d.id == me.id }))
+        .map(|d| json!({ "id": d.id, "name": d.name, "status": d.status, "lastSeenAt": d.last_seen_at, "createdAt": d.created_at, "current": d.id == me.id, "mayCommit": d.may_commit }))
         .collect();
     Json(json!({ "devices": list }))
 }
@@ -267,6 +275,86 @@ pub async fn take_over(State(app): State<AppState>, Authed(me): Authed, Path(id)
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewSessionBody {
+    agent: String,
+    folder: String,
+    #[serde(default)]
+    prompt: Option<String>,
+    /// Client id for this start: a repeat gets the earlier result, never a second agent.
+    #[serde(default)]
+    start_id: Option<String>,
+}
+
+/// Start an agent in a new tmux session (see `newsession`). 201 `{id, tmux, attach, startId, prompt?}` as
+/// soon as the session is listed; `prompt` is `{status: "pending"}` until the first message went in (then
+/// a `start` event).
+pub async fn new_session(State(app): State<AppState>, Authed(me): Authed, Json(body): Json<NewSessionBody>) -> Response {
+    let shown: String = body.folder.chars().take(200).collect(); // the 4096-byte limit is checked below
+    let agent: String = body.agent.chars().take(20).collect();
+    tracing::info!(device = %me.id, agent = ?agent, folder = ?shown, "new session requested from phone");
+    let res = match crate::newsession::folder_input(body.folder.trim(), &app.paths.home) {
+        Ok(folder) => {
+            let req = crate::newsession::Request {
+                agent: body.agent,
+                folder,
+                prompt: body.prompt,
+                start_id: body.start_id,
+                device: Some(me.id.clone()),
+            };
+            match crate::newsession::begin(&app, req) {
+                Ok(rx) => crate::newsession::until_listed(rx).await,
+                Err(r) => Err(r),
+            }
+        }
+        Err(r) => {
+            app.launcher.note_refusal();
+            Err(r)
+        }
+    };
+    match res {
+        Ok(v) => {
+            tracing::info!(device = %me.id, session = ?v["id"], tmux = ?v["tmux"], "new session started from phone");
+            (StatusCode::CREATED, Json(v)).into_response()
+        }
+        Err(r) => {
+            tracing::warn!(device = %me.id, code = r.code, status = r.status, "new session not started");
+            refused(r)
+        }
+    }
+}
+
+/// How a start with this `startId` went (`kl` never starts anything here): 200 with the start's body
+/// (`prompt.status` is `pending` until the first message went in), its refusal, 202 while it is still
+/// starting, or 404 if this server doesn't know it (e.g. it restarted).
+pub async fn start_status(State(app): State<AppState>, Authed(_): Authed, Path(id): Path<String>) -> Response {
+    use crate::newsession::Progress;
+    match app.launcher.progress(&id) {
+        Some(Progress::Starting) => (StatusCode::ACCEPTED, Json(json!({ "startId": id, "starting": true }))).into_response(),
+        Some(Progress::Listed(v) | Progress::Finished(Ok(v))) => Json(v).into_response(),
+        Some(Progress::Finished(Err(r))) => refused(r),
+        None => err(StatusCode::NOT_FOUND, "no such start"),
+    }
+}
+
+/// For the New session sheet: recent project folders and the agents installed here.
+pub async fn folders(State(app): State<AppState>, Authed(_): Authed) -> Response {
+    let a2 = app.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let sessions = a2.snapshot.read().unwrap().sessions.clone();
+        let folders = crate::newsession::recent_folders(&sessions, &a2.paths.home, &a2.launcher.roots);
+        let agents: Vec<Value> =
+            a2.launcher.installed().into_iter().map(|a| json!({ "id": a.id(), "name": a.harness().display_name() })).collect();
+        json!({ "folders": folders, "agents": agents })
+    })
+    .await;
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "folders failed"),
+    }
+}
+
 pub async fn approvals(State(app): State<AppState>, Authed(_): Authed) -> Json<Value> {
     let list = app.hub.list();
     Json(json!({ "v": crate::state::version_of(&list), "approvals": list }))
@@ -299,7 +387,8 @@ pub async fn decide(State(app): State<AppState>, Authed(me): Authed, Path(id): P
     }
 }
 
-/// Server-sent events: `sessions` (snapshot version) and `approvals` (approvals-list version) on change.
+/// Server-sent events: `sessions` (snapshot version) and `approvals` (approvals-list version) on change;
+/// `start` (`{startId, id, prompt}`) when the first message of a new session went in or failed.
 pub async fn events(State(app): State<AppState>, Authed(_): Authed) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let current = app.snapshot.read().unwrap().version.clone();
     let first = tokio_stream::iter([
@@ -310,5 +399,9 @@ pub async fn events(State(app): State<AppState>, Authed(_): Authed) -> Sse<impl 
         BroadcastStream::new(app.changes.subscribe()).filter_map(|v| v.ok()).map(|v| Ok(Event::default().event("sessions").data(v)));
     let approvals =
         BroadcastStream::new(app.hub.changes.subscribe()).filter_map(|v| v.ok()).map(|v| Ok(Event::default().event("approvals").data(v)));
-    Sse::new(first.chain(sessions.merge(approvals))).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("ping"))
+    let starts = BroadcastStream::new(app.launcher.events.subscribe())
+        .filter_map(|v| v.ok())
+        .map(|v| Ok(Event::default().event("start").data(v.to_string())));
+    Sse::new(first.chain(sessions.merge(approvals).merge(starts)))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("ping"))
 }

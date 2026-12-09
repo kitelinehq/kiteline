@@ -72,7 +72,7 @@ notifications), so pick one:
 | `kl setup`, `kl password` | Set / change the phone password |
 | `kl serve [--port N] [--lan] [--tunnel \| --tailscale]` | Run the server in the foreground (`tailscale = true` in config.toml does the same for the background service) |
 | `kl pair [--url URL]` | One-time pairing QR code / link (10 minutes); uses the Tailscale address when Tailscale Serve points at Kiteline, else the quick tunnel |
-| `kl devices`, `kl devices approve ID`, `kl devices revoke ID` | Manage phones |
+| `kl devices`, `kl devices approve ID`, `kl devices revoke ID`, `kl devices allow-commit ID`, `kl devices deny-commit ID` | Manage phones, and which may commit and push from the Changes view |
 | `kl install [--dry-run]`, `kl uninstall` | Background service |
 | `kl status`, `kl doctor` | Is it running; what's wrong |
 | `kl hooks install [--settings FILE]`, `kl hooks uninstall`, `kl hooks` | Claude Code hooks: approvals on the phone, instant "arrived/done" (merges into `~/.claude/settings.json`, keeps a backup) |
@@ -83,8 +83,9 @@ notifications), so pick one:
 - **Controlling sessions and notifications.** Send messages, keys and live screen work in tmux, iTerm2 and
   Terminal.app. Run `kl hooks install` once for Claude Code approvals. To send to Codex from the phone, start it with `kl codex`.
   See [docs/sessions.md](docs/sessions.md).
-- **Security model.** Pairing, device approval, hashed passwords, rate limits and what notifications reveal.
-  See [docs/security.md](docs/security.md).
+- **Security model.** Pairing, device approval, hashed passwords, rate limits, strict Origin checks and what
+  notifications reveal. See [docs/security.md](docs/security.md), the [threat model](docs/threat-model.md) and
+  [SECURITY.md](SECURITY.md) for reporting a vulnerability.
 - **Configuration.** Where data, config and the background service live, and the `config.toml` options.
   See [docs/configuration.md](docs/configuration.md).
 

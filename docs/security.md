@@ -11,9 +11,22 @@
   approve devices (files are `0600` in a `0700` folder).
 - Password hashed with Argon2id; device cookies are random 256-bit secrets stored as SHA-256 hashes;
   `HttpOnly; SameSite=Strict` (and `Secure` over HTTPS); 30-day expiry.
-- Sign-in rate limit: 8 per minute per IP, 60 per hour overall.
-- Strict CSP (no inline script), `frame-ancestors 'none'`, same-origin check on the API,
-  no transcript paths sent to the phone.
+- Sign-in rate limit: 8 per minute per client IP, 60 per hour overall. Forwarded client addresses are believed
+  only from Tailscale Serve, the quick tunnel or a name in `allowed_hosts`.
+- **DNS-rebinding defence:** requests must name Kiteline by an address it serves (`127.0.0.1`, `localhost`,
+  the machine's name on the LAN port, the Tailscale/tunnel name, `allowed_hosts`); any other Host gets 421.
+- **Strict Origin check:** every state-changing request (POST/PUT/DELETE…) must carry an `Origin` equal to the
+  address it was sent to, scheme included (`https://` over HTTPS, `http://` only on the local listener); a
+  missing, `null` or foreign Origin gets 403, even with a valid cookie. The CLI never
+  writes over HTTP and `kl hook` uses the owner-only Unix socket, so there is no exception for local tools.
+- Strict CSP (no inline script), `frame-ancestors 'none'`, no transcript paths sent to the phone.
+- **Take over does not carry approval-lowering flags:** a session moved into tmux from the phone restarts
+  without `--dangerously-skip-permissions`, `--allowedTools`, a bypassing `--permission-mode`, Codex `--yolo`,
+  `-a never`, `-s danger-full-access` or lowering `-c` overrides, and the phone says what was dropped. Flags
+  Kiteline can't check (`--settings`, Codex `--profile` / `-c profile=…`, any flag it doesn't know) stop the
+  take-over instead. The agent's own settings files still apply, as at the desk. The environment is handed
+  over in a private file, not on the command line.
+- Reporting a vulnerability: see [SECURITY.md](../SECURITY.md); threat model: [threat-model.md](threat-model.md).
 - **Web Push** (notifications) goes through your browser's push service: Google (Chrome, Android), Apple
   (Safari, iPhone), Mozilla (Firefox) or Microsoft (Edge on Windows). Each message is encrypted for the phone
   (RFC 8291) and signed with this install's key (VAPID, RFC 8292); the service sees when a message arrives, how

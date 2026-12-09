@@ -1,31 +1,62 @@
 name: ci
 
+# Ubuntu (job linux) runs on every push and pull request. macOS (10x the minutes on a private repo), the
+# release-binary job (install.sh + systemd --user) and the release-config job run only on manual dispatch,
+# release tags (v*) and the nightly schedule. On manual dispatch only, by input: release_dry_run builds the
+# whole release with cargo-dist (release.yml, publishes nothing) and runs the package install tests
+# (package-tests.yml: Homebrew, .deb, .rpm); package_tests_run_id re-runs only those tests on the artifacts of
+# an earlier run. A tag push runs the same release build and tests in release.yml before publishing.
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_dry_run:
+        description: "Also build the release (cargo-dist, all 4 targets) and run the package install tests; publishes nothing"
+        type: boolean
+        default: false
+      draft_release:
+        description: "With release_dry_run: also upload the assets to a DRAFT pre-release, check it, delete it (no tag)"
+        type: boolean
+        default: false
+      skip_macos:
+        description: "Release dry run / package tests: skip the Homebrew tests (both macOS runners)"
+        type: boolean
+        default: false
+      arm64_optional:
+        description: "Release dry run / package tests: do not fail when no macos-15 (arm64) runner picks up the Apple silicon test"
+        type: boolean
+        default: false
+      package_tests_run_id:
+        description: "Only the package install tests, on the artifacts of this earlier run (run ID)"
+        type: string
+        default: ""
+  schedule:
+    - cron: '23 3 * * *'
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A push or pull request cancels the older run on its ref; a run by hand is never cancelled by another one.
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Tools
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq tmux
-          rustup component add clippy rustfmt
+          rustup toolchain install   # the pinned one, from rust-toolchain.toml (with clippy, rustfmt)
           tmux -V; node --version; cargo --version
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -37,6 +68,10 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Dependencies (cargo deny check, deny.toml)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
       - name: Rust tests
         run: cargo test --workspace
       - name: Build
@@ -55,3 +90,127 @@ jobs:
         run: tests/e2e/tailscale.sh
       - name: Web Push (local mock push service)
         run: tests/e2e/push.sh
+      - name: Other model-free e2e (tests/e2e/MODEL_FREE)
+        run: |
+          set -e
+          grep -v -e '^#' -e '^$' tests/e2e/MODEL_FREE | while read -r t; do echo "::group::$t"; "tests/e2e/$t.sh"; echo "::endgroup::"; done
+
+  macos:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/')
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-15: Apple silicon. macos-15-intel: Intel (x86_64 build and the Intel install path).
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Tools
+        run: |
+          brew install tmux
+          rustup toolchain install   # the pinned one, from rust-toolchain.toml (with clippy, rustfmt)
+          tmux -V; node --version; cargo --version; uname -m; sw_vers -productVersion
+          command -v sha256sum || echo "no sha256sum (installer uses shasum -a 256)"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ matrix.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ matrix.os }}-cargo-
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Rust tests
+        run: cargo test --workspace
+      - name: Build
+        run: cargo build -p kiteline
+      - name: Smoke test (real binary)
+        run: tests/smoke.sh
+      - name: Phone UI test (jsdom)
+        run: cd web/test && npm install --no-audit --no-fund && node ui.test.js
+      - name: tmux e2e (fake agent)
+        run: |
+          set -e
+          for t in fake-send takeover tmux-no-locale tailscale push; do echo "::group::$t"; "tests/e2e/$t.sh"; echo "::endgroup::"; done
+      - name: Other model-free e2e (tests/e2e/MODEL_FREE)
+        run: |
+          set -e
+          grep -v -e '^#' -e '^$' tests/e2e/MODEL_FREE | while read -r t; do echo "::group::$t"; "tests/e2e/$t.sh"; echo "::endgroup::"; done
+
+  # The binary users download: static musl, profile dist (what cargo-dist builds), through install/install.sh
+  # from a local fake release, then the real systemd --user service: install, crash restart, upgrade, uninstall.
+  linux-release-binary:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+          rustup toolchain install   # the pinned one, from rust-toolchain.toml
+          rustup target add "$TARGET"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: linux-dist-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: linux-dist-cargo-
+      - name: Build like dist (profile dist, static musl)
+        run: |
+          cargo build -p kiteline --profile dist --target "$TARGET"
+          file "target/$TARGET/dist/kl"
+          "target/$TARGET/dist/kl" --version
+      - name: Installer e2e with the release binary
+        run: KL="$PWD/target/$TARGET/dist/kl" tests/e2e/install.sh
+      - name: Upgrade e2e (kl install --dry-run) with the release binary
+        run: KL="$PWD/target/$TARGET/dist/kl" tests/e2e/upgrade.sh
+      - name: systemd --user (real service, upgrade)
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          for i in $(seq 1 20); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 0.5; done
+          [ -S "$XDG_RUNTIME_DIR/bus" ] || { echo "::error::no user D-Bus at $XDG_RUNTIME_DIR/bus after 10 s"; exit 1; }
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          KL="$PWD/target/$TARGET/dist/kl" tests/linux/systemd.sh
+
+  release-config:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Rust toolchain (rust-toolchain.toml; dist plan runs cargo metadata)
+        run: rustup toolchain install && cargo --version
+      - name: Install dist 0.34.0 (release tarball, sha256 checked)
+        run: packaging/install-dist.sh
+      - name: dist plan vs installer, workflows, packaging (fake nfpm)
+        run: tests/e2e/release-config.sh
+
+  # The release pipeline as a dry run (see the top of this file and docs/release.md).
+  release-dry-run:
+    if: github.event_name == 'workflow_dispatch' && inputs.release_dry_run
+    permissions:
+      contents: write   # only used with draft_release (a draft release creates no tag)
+      actions: read
+    uses: ./.github/workflows/release.yml
+
+  package-tests:
+    if: github.event_name == 'workflow_dispatch' && inputs.package_tests_run_id != ''
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/package-tests.yml
+    with:
+      run_id: ${{ inputs.package_tests_run_id }}
+      skip_macos: ${{ inputs.skip_macos }}
+      arm64_optional: ${{ inputs.arm64_optional }}

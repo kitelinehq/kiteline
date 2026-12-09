@@ -68,6 +68,20 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Start Claude Code or Codex in a new tmux session (the phone sees it at once), optionally with a
+    /// first message. Same checks as New session on the phone.
+    New {
+        /// claude or codex (default: the first one installed).
+        #[arg(long, value_parser = ["claude", "codex"])]
+        agent: Option<String>,
+        /// Folder to start in (default: the current folder). Must be inside your home folder or a
+        /// `new_session_roots` folder.
+        #[arg(long)]
+        folder: Option<std::path::PathBuf>,
+        /// First message, typed in once the agent is ready (never put on its command line).
+        #[arg(trailing_var_arg = true)]
+        message: Vec<String>,
+    },
     /// Is the server running?
     Status,
     /// Check the setup and explain any problem.
@@ -95,6 +109,13 @@ enum Cmd {
     /// Run as a Claude Code hook (reads the event on stdin). Installed by `kl hooks install`.
     #[command(hide = true)]
     Hook,
+    /// Used by take-over: load the environment file (then delete it) and run the agent.
+    #[command(hide = true, name = "takeover-exec")]
+    TakeoverExec {
+        env_file: std::path::PathBuf,
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     /// Change the phone password.
     Password {
         #[arg(long)]
@@ -137,6 +158,16 @@ enum DeviceCmd {
     },
     /// Remove a device; it must sign in again.
     Revoke {
+        #[arg(allow_hyphen_values = true)]
+        id: String,
+    },
+    /// Let a device commit and push from the Changes view (each still asks to confirm; hooks run).
+    AllowCommit {
+        #[arg(allow_hyphen_values = true)]
+        id: String,
+    },
+    /// Stop a device from committing and pushing (the phone can also turn this off itself).
+    DenyCommit {
         #[arg(allow_hyphen_values = true)]
         id: String,
     },
@@ -194,6 +225,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             let (paths, config) = load()?;
             print_sessions(&paths, &config, all, json)
         }
+        Cmd::New { agent, folder, message } => {
+            let (paths, config) = load()?;
+            new_session(&paths, &config, agent, folder, message.join(" "))
+        }
         Cmd::Status => status(),
         Cmd::Doctor => {
             let (paths, config) = load()?;
@@ -211,6 +246,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Hook => {
             hooks::run_hook();
             Ok(())
+        }
+        Cmd::TakeoverExec { env_file, command } => {
+            let err = kl_server::takeover::exec_with_env_file(&env_file, &command[0], &command[1..]);
+            Err(anyhow::anyhow!("cannot start {}: {err}", command[0].to_string_lossy()))
         }
         Cmd::Hooks { action } => {
             let (paths, config) = load()?;
@@ -298,10 +337,11 @@ fn serve(port: Option<u16>, lan: bool, tunnel: bool, tailscale: bool, tailscale_
             // In the background, so the local listener starts at once even while Tailscale is still starting.
             // A pairing code is printed only for a person watching (flag given or a terminal): a background
             // service logs just the address; `kl pair` makes a code on demand.
-            let (paths, port, rt) = (paths.clone(), config.port, runtime.clone());
+            let (paths, port, rt, app) = (paths.clone(), config.port, runtime.clone(), app.clone());
             let show_code = tailscale_flag || std::io::stdout().is_terminal();
             tokio::task::spawn_blocking(move || match tailscale_setup(port, tailscale_name_ok) {
                 Ok(url) => {
+                    app.hosts.allow(&url);
                     let mut rt = client::Runtime::read(&paths).unwrap_or(rt);
                     rt.tailscale_url = Some(url.clone());
                     let _ = rt.write(&paths);
@@ -314,10 +354,19 @@ fn serve(port: Option<u16>, lan: bool, tunnel: bool, tailscale: bool, tailscale_
                 }
                 Err(e) => tracing::error!("tailscale: {e:#}"),
             });
+        } else {
+            // Tailscale Serve set up earlier (or by hand) still forwards its ts.net name here: accept it.
+            let (port, app) = (config.port, app.clone());
+            tokio::task::spawn_blocking(move || {
+                if let Some(url) = tailscale_active_url(port) {
+                    app.hosts.allow(&url);
+                }
+            });
         }
         let _tunnel = if tunnel {
             match tunnel::start(config.port).await {
                 Ok(t) => {
+                    app.hosts.allow(&t.url);
                     let mut r = runtime.clone();
                     r.tunnel_url = Some(t.url.clone());
                     r.write(&paths)?;
@@ -426,7 +475,14 @@ fn devices(action: DeviceCmd) -> anyhow::Result<()> {
                     DeviceStatus::Approved => "approved",
                     DeviceStatus::Pending => "PENDING ",
                 };
-                println!("{:<14} {status}  {:<10} last seen {} from {}", d.id, d.name, d.last_seen_at.format("%Y-%m-%d %H:%M"), d.last_ip);
+                let commit = if d.may_commit { "  may commit and push" } else { "" };
+                println!(
+                    "{:<14} {status}  {:<10} last seen {} from {}{commit}",
+                    d.id,
+                    d.name,
+                    d.last_seen_at.format("%Y-%m-%d %H:%M"),
+                    d.last_ip
+                );
             }
         }
         DeviceCmd::Approve { id } => {
@@ -438,6 +494,63 @@ fn devices(action: DeviceCmd) -> anyhow::Result<()> {
             anyhow::ensure!(n > 0, "no device with id {id}");
             println!("Removed {n} device(s).");
         }
+        DeviceCmd::AllowCommit { id } => {
+            let d = files.set_may_commit(&id, true)?;
+            println!("{} ({}) may now commit and push from the Changes view. Undo: kl devices deny-commit {}", d.id, d.name, d.id);
+        }
+        DeviceCmd::DenyCommit { id } => {
+            let d = files.set_may_commit(&id, false)?;
+            println!("{} ({}) may no longer commit or push.", d.id, d.name);
+        }
+    }
+    Ok(())
+}
+
+/// `kl new`: the phone's New session, from this terminal.
+fn new_session(
+    paths: &Paths,
+    config: &Config,
+    agent: Option<String>,
+    folder: Option<std::path::PathBuf>,
+    message: String,
+) -> anyhow::Result<()> {
+    use kl_server::newsession::{self, Agent};
+    let app = kl_server::App::new(paths.clone(), config.clone());
+    let agent = match agent {
+        Some(a) => a,
+        None => app.launcher.installed().first().map(|a| a.id().to_string()).unwrap_or_else(|| Agent::Claude.id().to_string()),
+    };
+    let folder = match folder {
+        Some(f) if f.starts_with("~") => paths.home.join(f.strip_prefix("~").unwrap_or(&f)),
+        Some(f) if f.is_absolute() => f,
+        Some(f) => std::env::current_dir()?.join(f),
+        None => std::env::current_dir()?,
+    };
+    let rt = tokio::runtime::Runtime::new()?;
+    let prompt = (!message.trim().is_empty()).then_some(message);
+    let req = newsession::Request { agent, folder, prompt, start_id: None, device: None };
+    let v = rt
+        .block_on(async {
+            let rx = newsession::begin(&app, req)?;
+            tokio::select! {
+                r = newsession::until_finished(rx.clone()) => r,
+                // Ctrl-C while waiting for the agent closes its tmux session; once listed, the agent stays.
+                _ = tokio::signal::ctrl_c() => {
+                    app.launcher.cancel();
+                    newsession::until_listed(rx).await
+                }
+            }
+        })
+        .map_err(|r| anyhow::anyhow!("{}", r.message))?;
+    let name = app.session(v["id"].as_str().unwrap_or_default()).map(|s| s.harness.display_name()).unwrap_or("The agent");
+    println!("{name} started in tmux session {} ({}).", v["tmux"].as_str().unwrap_or_default(), v["id"].as_str().unwrap_or_default());
+    println!("Follow it here: {}", v["attach"].as_str().unwrap_or_default());
+    match (v["prompt"]["status"].as_str(), v["prompt"]["error"].as_str()) {
+        (Some("delivered"), _) => println!("First message delivered."),
+        (Some("pending"), _) => println!("First message not confirmed: check the session."),
+        (Some(_), _) => println!("First message typed (not confirmed yet)."),
+        (None, Some(e)) => eprintln!("The first message was not sent: {e}"),
+        _ => {}
     }
     Ok(())
 }
@@ -513,9 +626,13 @@ mod tests {
 
     #[test]
     fn device_ids_starting_with_a_hyphen_are_ids_not_options() {
-        for action in ["revoke", "approve"] {
+        for action in ["revoke", "approve", "allow-commit", "deny-commit"] {
             let cli = Cli::try_parse_from(["kl", "devices", action, "-xY3k_9aB2cD"]).unwrap();
-            let Some(Cmd::Devices { action: Some(DeviceCmd::Revoke { id } | DeviceCmd::Approve { id }) }) = cli.cmd else {
+            let Some(Cmd::Devices {
+                action:
+                    Some(DeviceCmd::Revoke { id } | DeviceCmd::Approve { id } | DeviceCmd::AllowCommit { id } | DeviceCmd::DenyCommit { id }),
+            }) = cli.cmd
+            else {
                 panic!("{action}")
             };
             assert_eq!(id, "-xY3k_9aB2cD");

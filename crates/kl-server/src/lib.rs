@@ -5,8 +5,11 @@
 
 pub mod api;
 pub mod auth;
+pub mod changes;
 pub mod codex;
+pub mod git;
 pub mod hooks;
+pub mod newsession;
 pub mod push;
 pub mod security;
 pub mod send;
@@ -32,7 +35,9 @@ pub fn router(app: Arc<App>, https: bool) -> Router {
         .route("/api/auth/status", get(api::auth_status))
         .route("/api/auth", post(api::sign_in))
         .route("/api/auth/logout", post(api::sign_out))
-        .route("/api/sessions", get(api::sessions))
+        .route("/api/sessions", get(api::sessions).post(api::new_session))
+        .route("/api/folders", get(api::folders))
+        .route("/api/starts/{id}", get(api::start_status))
         .route("/api/sessions/{id}", get(api::session_detail))
         .route("/api/sessions/{id}/send", post(api::send))
         .route("/api/sessions/{id}/screen", get(api::screen))
@@ -46,13 +51,16 @@ pub fn router(app: Arc<App>, https: bool) -> Router {
         .route("/api/push/subscription", put(push::subscribe).delete(push::unsubscribe))
         .route("/api/push/settings", put(push::settings))
         .route("/api/push/test", post(push::test))
-        .route("/api/presence", post(push::presence));
+        .route("/api/presence", post(push::presence))
+        .merge(changes::routes());
     Router::new()
         .merge(api)
         .route("/", get(web::index))
         .route("/{*path}", get(web::asset))
-        .layer(Extension(security::Https(https)))
         .layer(middleware::from_fn(security::same_origin))
+        .layer(middleware::from_fn_with_state(app.clone(), security::allowed_host))
+        // Outside both checks, so they see which listener this is.
+        .layer(Extension(security::Https(https)))
         .layer(middleware::from_fn(security::harden))
         .layer(CompressionLayer::new().br(true).gzip(true))
         .with_state(app)

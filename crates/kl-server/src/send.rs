@@ -4,9 +4,9 @@
 //! 1. `deliveryId` seen before → return the earlier result; never type twice.
 //! 2. One delivery per session at a time.
 //! 3. Same process `(pid, start)`, still in the foreground of its tty.
-//! 4. A terminal adapter exists (tmux, Terminal.app); otherwise the session is read-only.
-//! 5. The input line is empty (someone typing at the desk, or a menu, → refuse with 409).
-//! 6. Paste + submit; tmux re-checks identity/foreground right before Return.
+//! 4. A terminal adapter exists (tmux, Terminal.app, iTerm2); otherwise the session is read-only.
+//! 5. The input line is empty (someone typing at the desk, or a numbered menu, → refuse with 409).
+//! 6. Paste + submit; tmux and iTerm2 re-check identity/foreground right before Return.
 //! 7. Confirm arrival: Claude's `UserPromptSubmit` hook, else the transcript's last prompt.
 //!    Never re-send automatically.
 
@@ -71,14 +71,130 @@ fn live_target(s: &Session) -> Result<(i32, String), Refused> {
     let (Some(pid), Some(start)) = (s.pid, s.pid_start) else {
         return Err(refuse(409, "not_running", "Can't find the agent process for this session."));
     };
-    let p = kl_platform::proc_info(pid).filter(|p| p.start == start).ok_or_else(|| refuse(409, "gone", "The agent process has exited."))?;
+    check_target(&kl_platform::processes(), pid, start, kl_platform::other_namespace(pid) == Some(true))
+}
+
+/// The checks behind [`live_target`] on a process list: same `(pid, start)`, a terminal, no remote
+/// client in its foreground, not in a container, and the agent itself in the foreground.
+fn check_target(procs: &[kl_platform::ProcInfo], pid: i32, start: u64, other_ns: bool) -> Result<(i32, String), Refused> {
+    let p = procs.iter().find(|p| p.pid == pid && p.start == start).ok_or_else(|| refuse(409, "gone", "The agent process has exited."))?;
     if p.tty.is_empty() {
         return Err(refuse(409, "no_terminal", "This agent has no terminal (started in the background)."));
+    }
+    let remote = remote_reason(procs, p).or_else(|| other_ns.then(|| Remote::Inside("another namespace (a container or sandbox)".into())));
+    match remote {
+        Some(Remote::Foreground(r)) => {
+            return Err(refuse(
+                409,
+                "remote",
+                format!(
+                    "`{r}` is in the foreground of this terminal. It is one of the known remote clients (ssh, docker exec, kubectl exec…), so typing could reach another machine or a container. Kiteline never types into it."
+                ),
+            ))
+        }
+        Some(Remote::Inside(r)) => {
+            return Err(refuse(
+                409,
+                "remote",
+                format!("This agent runs inside {r}, so its terminal is not this computer's. Kiteline never types into it."),
+            ))
+        }
+        None => {}
     }
     if !p.foreground {
         return Err(refuse(409, "not_foreground", "The agent is not in the foreground of its terminal (is a command running in it?)."));
     }
-    Ok((pid, p.tty))
+    Ok((pid, p.tty.clone()))
+}
+
+/// The terminal leads off this machine: typing would land somewhere we can't see.
+#[derive(Debug, PartialEq)]
+pub enum Remote {
+    /// A known remote/container client is in the foreground of the agent's terminal.
+    Foreground(String),
+    /// The agent itself runs under one (a container's tty is not ours).
+    Inside(String),
+}
+
+/// Known remote and container clients: `ssh`, `mosh`, `docker exec`, `kubectl exec`, `nsenter`… or a
+/// container runtime shim. A list, so a client it doesn't know is not detected (docs/threat-model.md).
+pub fn remote_program(p: &kl_platform::ProcInfo) -> Option<String> {
+    let base = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
+    let name = p.argv.first().map(|a| base(a)).filter(|n| !n.is_empty()).unwrap_or_else(|| base(&p.comm));
+    let has = |words: &[&str]| p.argv.iter().skip(1).any(|a| words.contains(&a.as_str()));
+    match name.as_str() {
+        "ssh"
+        | "slogin"
+        | "dbclient"
+        | "mosh"
+        | "mosh-client"
+        | "autossh"
+        | "et"
+        | "telnet"
+        | "rlogin"
+        | "rsh"
+        | "tsh"
+        | "session-manager-plugin"
+        | "nsenter"
+        | "lxc-attach"
+        | "systemd-nspawn"
+        | "runc"
+        | "crun"
+        | "bwrap" => Some(name),
+        "docker" | "podman" | "nerdctl" | "docker-compose" | "lxc" | "incus" if has(&["exec", "attach", "run", "shell", "console"]) => {
+            Some(format!("{name} exec"))
+        }
+        "kubectl" | "oc" if has(&["exec", "attach", "debug", "run"]) => Some(format!("{name} exec")),
+        "vagrant" if has(&["ssh"]) => Some("vagrant ssh".into()),
+        "machinectl" if has(&["shell", "login"]) => Some("machinectl shell".into()),
+        "multipass" if has(&["shell", "exec"]) => Some("multipass shell".into()),
+        "flatpak" if has(&["run", "enter"]) => Some("flatpak run".into()),
+        n if n.starts_with("containerd-shim") || n == "conmon" || n == "conmonrs" => Some("a container".into()),
+        _ => None,
+    }
+}
+
+/// Is `q` a descendant of `pid`? (The agent's own children — `git push` over ssh, `docker run` in a
+/// tool call, a Docker MCP server — share its terminal but are not where typed text goes.)
+fn descends_from(procs: &[kl_platform::ProcInfo], q: &kl_platform::ProcInfo, pid: i32) -> bool {
+    let mut ppid = q.ppid;
+    for _ in 0..64 {
+        if ppid == pid {
+            return true;
+        }
+        if ppid <= 1 {
+            return false;
+        }
+        match procs.iter().find(|p| p.pid == ppid) {
+            Some(p) => ppid = p.ppid,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Is typing into `agent`'s terminal going off this machine? Checks the terminal's foreground
+/// processes (except the agent's own descendants) and the agent's ancestors.
+pub fn remote_reason(procs: &[kl_platform::ProcInfo], agent: &kl_platform::ProcInfo) -> Option<Remote> {
+    if let Some(r) = procs
+        .iter()
+        .filter(|q| q.pid != agent.pid && q.foreground && q.tty == agent.tty && !descends_from(procs, q, agent.pid))
+        .find_map(remote_program)
+    {
+        return Some(Remote::Foreground(r));
+    }
+    let mut ppid = agent.ppid;
+    for _ in 0..64 {
+        if ppid <= 1 {
+            break;
+        }
+        let Some(q) = procs.iter().find(|q| q.pid == ppid) else { break };
+        if let Some(r) = remote_program(q) {
+            return Some(Remote::Inside(if r.starts_with("a ") { r } else { format!("`{r}`") }));
+        }
+        ppid = q.ppid;
+    }
+    None
 }
 
 fn surface_for(tty: &str) -> Result<Surface, Refused> {
@@ -87,7 +203,7 @@ fn surface_for(tty: &str) -> Result<Surface, Refused> {
         NoSurface::Unsupported => refuse(
             409,
             "read_only",
-            "Kiteline can't type into this terminal app. Run the agent inside tmux (or Terminal.app on a Mac) to send from the phone.",
+            "Kiteline can't type into this terminal app. Run the agent inside tmux (or Terminal.app or iTerm2 on a Mac) to send from the phone.",
         ),
     })
 }
@@ -111,6 +227,13 @@ fn type_into(s: &Session, text: &str) -> Result<&'static str, Refused> {
                 409,
                 "desk_typing",
                 format!("Something is already in the agent's input at the computer (\u{201c}{t}\u{201d}). Not typing over it."),
+            ));
+        }
+        InputLine::Menu => {
+            return Err(refuse(
+                409,
+                "needs_answer",
+                "The agent is showing a question with numbered choices (for example whether to trust this folder). Answer it on the Screen view, then send your message.",
             ));
         }
         InputLine::Unknown => {
@@ -138,11 +261,13 @@ pub async fn send(app: Arc<App>, session_id: &str, text: String, delivery_id: &s
         return Err(refuse(413, "too_long", "Message too long (100 KB max)."));
     }
     let session = app.session(session_id).ok_or_else(|| refuse(404, "not_found", "No such session."))?;
-    if !app.deliveries.busy.lock().unwrap().insert(session_id.to_string()) {
+    // Keyed by the session found: a new session's placeholder id and its own id share one lock.
+    let key = session.id.clone();
+    if !app.deliveries.busy.lock().unwrap().insert(key.clone()) {
         return Err(refuse(409, "busy", "Another message to this session is still being sent."));
     }
     let result = send_locked(&app, session, text, delivery_id).await;
-    app.deliveries.busy.lock().unwrap().remove(session_id);
+    app.deliveries.busy.lock().unwrap().remove(&key);
     result
 }
 
@@ -238,6 +363,143 @@ mod tests {
         assert!(!valid_delivery_id("short"));
         assert!(!valid_delivery_id("has space here"));
         assert_eq!(norm("  fix\n the   bug "), "fix the bug");
+    }
+
+    fn proc(pid: i32, ppid: i32, argv: &[&str], tty: &str, fg: bool) -> kl_platform::ProcInfo {
+        kl_platform::ProcInfo {
+            pid,
+            ppid,
+            comm: argv[0].rsplit('/').next().unwrap().chars().take(15).collect(),
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            tty: tty.into(),
+            foreground: fg,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn remote_foreground_and_containers_are_never_typed_into() {
+        let tmux = proc(10, 1, &["tmux"], "", false);
+        let shell = proc(11, 10, &["-zsh"], "pts/3", false);
+        let agent = proc(12, 11, &["node", "/usr/bin/claude"], "pts/3", false);
+        let base = vec![tmux.clone(), shell.clone(), agent.clone()];
+        assert_eq!(remote_reason(&base, &agent), None, "plain tmux pane");
+        for (argv, want) in [
+            (&["ssh", "box.example.com"][..], "ssh"),
+            (&["/usr/bin/ssh", "-t", "box"][..], "ssh"),
+            (&["mosh-client", "-#", "box"][..], "mosh-client"),
+            (&["mosh", "box"][..], "mosh"),
+            (&["autossh", "box"][..], "autossh"),
+            (&["et", "box"][..], "et"),
+            (&["docker", "exec", "-it", "web", "bash"][..], "docker exec"),
+            (&["docker", "run", "-it", "ubuntu"][..], "docker exec"),
+            (&["podman", "exec", "-it", "c", "sh"][..], "podman exec"),
+            (&["kubectl", "exec", "-it", "pod", "--", "sh"][..], "kubectl exec"),
+            (&["kubectl", "-n", "x", "attach", "pod"][..], "kubectl exec"),
+            (&["vagrant", "ssh"][..], "vagrant ssh"),
+            (&["slogin", "box"][..], "slogin"),
+            (&["dbclient", "box"][..], "dbclient"),
+            (&["tsh", "ssh", "root@node"][..], "tsh"),
+            (&["session-manager-plugin", "{}", "us-east-1"][..], "session-manager-plugin"),
+            (&["nsenter", "-t", "1", "-a", "sh"][..], "nsenter"),
+            (&["lxc-attach", "-n", "c1"][..], "lxc-attach"),
+            (&["systemd-nspawn", "-D", "/srv/c"][..], "systemd-nspawn"),
+            (&["runc", "exec", "-t", "c1", "sh"][..], "runc"),
+            (&["crun", "exec", "c1", "sh"][..], "crun"),
+            (&["bwrap", "--bind", "/", "/", "sh"][..], "bwrap"),
+            (&["docker-compose", "exec", "web", "sh"][..], "docker-compose exec"),
+            (&["docker", "compose", "run", "web"][..], "docker exec"),
+            (&["lxc", "exec", "c1", "--", "bash"][..], "lxc exec"),
+            (&["incus", "shell", "c1"][..], "incus exec"),
+            (&["machinectl", "shell", "c1"][..], "machinectl shell"),
+            (&["multipass", "shell", "vm"][..], "multipass shell"),
+            (&["flatpak", "run", "org.example.App"][..], "flatpak run"),
+        ] {
+            let mut procs = base.clone();
+            procs.push(proc(20, 11, argv, "pts/3", true));
+            assert_eq!(remote_reason(&procs, &agent), Some(Remote::Foreground(want.into())), "{argv:?}");
+            // In the background, or on another terminal, it does not matter.
+            procs.last_mut().unwrap().foreground = false;
+            assert_eq!(remote_reason(&procs, &agent), None, "{argv:?} in the background");
+            procs.last_mut().unwrap().foreground = true;
+            procs.last_mut().unwrap().tty = "pts/4".into();
+            assert_eq!(remote_reason(&procs, &agent), None, "{argv:?} on another terminal");
+        }
+        for argv in [
+            &["docker", "logs", "-f", "web"][..],
+            &["kubectl", "get", "pods"][..],
+            &["vim", "ssh"][..],
+            &["sshd"][..],
+            &["machinectl", "list"][..],
+            &["flatpak", "list"][..],
+            &["multipass", "list"][..],
+        ] {
+            let mut procs = base.clone();
+            procs.push(proc(20, 11, argv, "pts/3", true));
+            assert_eq!(remote_reason(&procs, &agent), None, "{argv:?} is local");
+        }
+        // The agent inside a container (Linux shows its processes; its pts/N is the container's).
+        let shim = proc(5, 1, &["/usr/bin/containerd-shim-runc-v2", "-namespace", "moby"], "", false);
+        let inner = proc(12, 6, &["claude"], "pts/0", true);
+        let procs = vec![shim, proc(6, 5, &["bash"], "pts/0", false), inner.clone()];
+        assert_eq!(remote_reason(&procs, &inner), Some(Remote::Inside("a container".into())));
+        let conmon = vec![proc(5, 1, &["conmon"], "", false), proc(6, 5, &["sh"], "pts/0", false), inner.clone()];
+        assert_eq!(remote_reason(&conmon, &inner), Some(Remote::Inside("a container".into())));
+        let conmonrs = vec![proc(5, 1, &["conmonrs"], "", false), proc(6, 5, &["sh"], "pts/0", false), inner.clone()];
+        assert_eq!(remote_reason(&conmonrs, &inner), Some(Remote::Inside("a container".into())));
+        let bwrap = vec![proc(5, 1, &["bwrap", "--unshare-all", "claude"], "pts/0", false), proc(12, 5, &["claude"], "pts/0", true)];
+        assert_eq!(remote_reason(&bwrap, &bwrap[1]), Some(Remote::Inside("`bwrap`".into())));
+        // A parent loop cannot hang the check.
+        let looped = vec![proc(6, 7, &["a"], "", false), proc(7, 6, &["b"], "", false), proc(12, 6, &["claude"], "pts/0", true)];
+        assert_eq!(remote_reason(&looped, &looped[2]), None);
+    }
+
+    /// The agent's own children (a `git push` over ssh, `docker run` in a tool call, a Docker MCP server)
+    /// share its terminal and process group; they don't make the session remote.
+    #[test]
+    fn agent_children_do_not_make_the_session_remote() {
+        let shell = proc(11, 10, &["-zsh"], "pts/3", false);
+        let agent = proc(12, 11, &["node", "/usr/bin/claude"], "pts/3", true);
+        for child in [
+            &["ssh", "git@github.com", "git-receive-pack 'x.git'"][..],
+            &["docker", "run", "-i", "--rm", "mcp/github"][..],
+            &["kubectl", "exec", "pod", "--", "ls"][..],
+        ] {
+            let mut procs = vec![shell.clone(), agent.clone(), proc(30, 12, child, "pts/3", true)];
+            assert_eq!(remote_reason(&procs, &agent), None, "{child:?} as the agent's child");
+            // A grandchild (git → ssh) too.
+            procs[2] = proc(30, 12, &["git", "push"], "pts/3", true);
+            procs.push(proc(31, 30, child, "pts/3", true));
+            assert_eq!(remote_reason(&procs, &agent), None, "{child:?} as the agent's grandchild");
+            // The same program started by the shell (a sibling) is still remote.
+            procs.push(proc(32, 11, child, "pts/3", true));
+            assert!(matches!(remote_reason(&procs, &agent), Some(Remote::Foreground(_))), "{child:?} from the shell");
+        }
+    }
+
+    /// `(pid, start)` identity, terminal, remote, namespace and foreground checks on a process list.
+    #[test]
+    fn target_needs_same_pid_and_start_in_the_foreground() {
+        let mut agent = proc(12, 11, &["claude"], "pts/3", true);
+        agent.start = 1_700_000_000;
+        let procs = vec![proc(11, 1, &["-zsh"], "pts/3", false), agent.clone()];
+        assert_eq!(check_target(&procs, 12, 1_700_000_000, false).unwrap(), (12, "pts/3".to_string()));
+        assert_eq!(check_target(&procs, 12, 1_700_000_001, false).unwrap_err().code, "gone", "pid reused by another process");
+        assert_eq!(check_target(&procs, 13, 1_700_000_000, false).unwrap_err().code, "gone");
+        let r = check_target(&procs, 12, 1_700_000_000, true).unwrap_err();
+        assert_eq!((r.code, r.message.contains("namespace")), ("remote", true), "{r:?}");
+        let mut bg = procs.clone();
+        bg[1].foreground = false;
+        assert_eq!(check_target(&bg, 12, 1_700_000_000, false).unwrap_err().code, "not_foreground");
+        let mut no_tty = procs.clone();
+        no_tty[1].tty.clear();
+        assert_eq!(check_target(&no_tty, 12, 1_700_000_000, false).unwrap_err().code, "no_terminal");
+        let mut ssh = procs.clone();
+        ssh[1].foreground = false;
+        ssh.push(proc(20, 11, &["ssh", "box"], "pts/3", true));
+        let r = check_target(&ssh, 12, 1_700_000_000, false).unwrap_err();
+        assert_eq!(r.code, "remote");
+        assert!(r.message.contains("known remote clients"), "{}", r.message);
     }
 
     #[test]

@@ -41,6 +41,10 @@ pub struct App {
     pub codex: crate::codex::Codex,
     /// Web Push keys, presence and delivery results. Sending runs only in `serve` (`push::run`).
     pub push: crate::push::Push,
+    /// Host names requests may carry (DNS-rebinding defence); `serve` adds the Tailscale/tunnel names.
+    pub hosts: crate::security::Hosts,
+    /// Agent programs and the start limit for new sessions from the phone.
+    pub launcher: crate::newsession::Launcher,
 }
 
 pub fn version_of<T: serde::Serialize>(value: &T) -> String {
@@ -55,9 +59,11 @@ impl App {
         if config.history_days > 0 {
             discovery.max_age = Some(Duration::from_secs(config.history_days as u64 * 86_400));
         }
+        let launcher = crate::newsession::Launcher::new(&paths.home, &config);
         Arc::new(App {
             auth: Mutex::new(AuthState::new(&paths)),
             push: crate::push::Push::new(&paths, &config),
+            hosts: crate::security::Hosts::new(&crate::hostname(), &config.allowed_hosts),
             discovery: Mutex::new(discovery),
             paths,
             config,
@@ -68,6 +74,7 @@ impl App {
             wake: Notify::new(),
             deliveries: Default::default(),
             codex: Default::default(),
+            launcher,
         })
     }
 
@@ -80,6 +87,7 @@ impl App {
             let probe = LiveProbe::collect(&self.paths);
             add_new_live_sessions(&mut sessions, &probe);
             apply_live_state(&mut sessions, &probe);
+            self.launcher.place_new_panes(&mut sessions, &probe);
         }
         tracing::debug!(
             sessions = sessions.len(),
@@ -117,8 +125,11 @@ impl App {
         self.rescan();
     }
 
+    /// A session by id; a placeholder id of a new session also finds the session it became.
     pub fn session(&self, id: &str) -> Option<Session> {
-        self.snapshot.read().unwrap().sessions.iter().find(|s| s.id == id).cloned()
+        let snap = self.snapshot.read().unwrap();
+        let find = |id: &str| snap.sessions.iter().find(|s| s.id == id).cloned();
+        find(id).or_else(|| self.launcher.alias(id).and_then(|real| find(&real)))
     }
 }
 

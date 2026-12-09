@@ -1,0 +1,42 @@
+# .deb and .rpm for Linux, built by packaging/build-packages.sh in the release-packages CI job from the
+# static musl release binaries (no rebuild). nfpm expands ${VERSION} and ${ARCH} (amd64 / arm64; nfpm maps
+# arm64 -> aarch64 and amd64 -> x86_64 for rpm). The script stages the binaries in ./stage/ before running nfpm.
+name: kiteline
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+version_schema: semver
+section: utils
+priority: optional
+maintainer: Kiteline <dev@kiteline.dev>
+vendor: Kiteline
+homepage: https://kiteline.dev
+license: Apache-2.0
+description: |
+  Kiteline: watch and answer your coding agents (Claude Code, Codex) from your phone.
+  Run `kl setup`, then `kl install` to start the background service (systemd --user).
+recommends:
+  - tmux
+contents:
+  - src: ./stage/kl
+    dst: /usr/bin/kl
+    file_info:
+      mode: 0755
+  - src: ./stage/kiteline
+    dst: /usr/bin/kiteline
+    file_info:
+      mode: 0755
+  # Owned by the package, so rpm -e / dnf remove also removes the folder (dpkg removes empty folders anyway).
+  - dst: /usr/share/doc/kiteline
+    type: dir
+    file_info:
+      mode: 0755
+  - src: ./stage/LICENSE
+    dst: /usr/share/doc/kiteline/LICENSE
+  - src: ./stage/NOTICE
+    dst: /usr/share/doc/kiteline/NOTICE
+# Upgrade / removal notes about the background service (packaging/postinstall.sh, preremove.sh; copied
+# next to this file by build-packages.sh).
+scripts:
+  postinstall: ./postinstall.sh
+  preremove: ./preremove.sh

@@ -2,7 +2,7 @@
 // notifications. Every push shows a notification: iOS drops the subscription otherwise.
 const SHELL = 'kl-shell-v3';
 const FILES = [
-  '/', '/app.js', '/styles.css', '/manifest.webmanifest', '/icon.svg', '/icon-180.png', '/icon-192.png',
+  '/', '/app.js', '/styles.css', '/changes.js', '/changes.css', '/manifest.webmanifest', '/icon.svg', '/icon-180.png', '/icon-192.png',
   '/fonts/schibsted-grotesk-latin-wght-normal.woff2', '/fonts/schibsted-grotesk-latin-ext-wght-normal.woff2',
   '/fonts/commit-mono-latin-400-normal.woff2',
 ];

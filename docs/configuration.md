@@ -19,6 +19,7 @@ lan_port = 4391
 scan_interval_secs = 3
 history_days = 30        # hide older history (0 = all)
 push_extra_hosts = []    # extra Web Push service hosts the server may send to (matched on a dot boundary)
+allowed_hosts = []       # extra names the app may be opened on (your own reverse proxy); others get 421
 ```
 
 ## Background service

@@ -578,9 +578,9 @@ try {
     assert.equal($('.notif').textContent, "Push notificationsThis browser can't show notifications from Kiteline.");
     assert.equal($('.notif button'), null, 'no control where push cannot work');
     assert.doesNotMatch($('main').textContent, /Coming soon/);
-    assert.equal($$('input[type=checkbox], [role=switch]').length, 0, 'no switches');
+    assert.equal($$('.notif input[type=checkbox], .notif [role=switch]').length, 0, 'no notification switches');
     assert.equal($('.desk').textContent, '$ kl devices revoke <id>');
-    assert.deepEqual(texts('.head').map(t => t.replace(/\d+$/, '')), ['Devices', 'Notifications', 'Home screen', 'About']);
+    assert.deepEqual(texts('.head').map(t => t.replace(/\d+$/, '')), ['Devices', 'Changes', 'Notifications', 'Home screen', 'About']);
     assert.doesNotMatch($('main').textContent, /\[object|null|undefined/);
     w.__stub = async u => { const p = new URL(u).pathname; if (p === '/api/devices' || p === '/api/auth/logout') throw new TypeError('offline'); };
     await back('list');
@@ -712,7 +712,7 @@ try {
     $$('.notif button.btn.line').find(b => b.textContent === 'Turn off').click();
     await until(() => /When an agent finishesOff/.test(pushText()), 'finished off');
     assert.equal((await pushState()).finished, false);
-    assert.equal($$('[role=switch], input[type=checkbox]').length, 0, 'buttons, not switches');
+    assert.equal($$('.notif [role=switch], .notif input[type=checkbox]').length, 0, 'buttons, not switches');
     // A failing push service: the reason shows in place, and "On" says the last one failed.
     pushMock.status = 400;
     await sleep(5100); // one test per 5 s
@@ -830,6 +830,198 @@ try {
     use(main);
   });
 
+  // New session sheet. /api/folders and POST /api/sessions are stubbed (what is installed depends on the machine;
+  // tests/e2e/new-session.sh starts a real fake agent); the conversation that opens is the fixture's.
+  const FOLDERS = { agents: [{ id: 'claude', name: 'Claude Code' }, { id: 'codex', name: 'Codex' }],
+    folders: [{ path: '/work/app', label: '/work/app' }, { path: '/work/api', label: '/work/api' }] };
+  function newStub(o) {
+    o.posts = [];
+    return async (u, opts, real) => {
+      const p = new URL(u).pathname;
+      if (p === '/api/folders') return json(o.folders || FOLDERS);
+      if (p === '/api/sessions' && opts.method === 'POST') { o.posts.push(JSON.parse(opts.body)); await sleep(o.delay || 50); return json(o.reply.body, o.reply.status); }
+      if (o.typeable && p === `/api/sessions/${ABC}` && (!opts.method || opts.method === 'GET')) {
+        const b = await (await real(u, opts)).json();
+        if (b.same) return json(b);
+        b.terminal = { kind: 'tmux', canType: true, keys: true };
+        b.session.liveState = 'open';
+        return json(b);
+      }
+    };
+  }
+
+  await step('new session: button on the list → sheet with installed agents, recent folders, labelled fields; Back returns', async () => {
+    const main = dom;
+    const o = { reply: { status: 201, body: {} } };
+    use(await open(`${BASE}/`, { stub: newStub(o) }));
+    const btn = await until(() => view() === 'list' && $('#new'), 'New session button');
+    assert.equal(btn.textContent, 'New session');
+    assert.equal(btn.querySelector('svg').getAttribute('aria-hidden'), 'true');
+    btn.click();
+    await until(() => view() === 'new' && $('#nf-folder'), 'sheet');
+    assert.equal(w.location.search, '?new');
+    assert.deepEqual(texts('h1'), ['New session']);
+    assert.ok(!$('#back').hidden && $('#backlabel').textContent === 'Sessions' && $('#menu').hidden);
+    assert.deepEqual(texts('.nf .chip'), ['Claude Code', 'Codex']);
+    assert.deepEqual($$('.nf .chip').map(c => c.getAttribute('aria-pressed')), ['true', 'false'], 'first installed agent chosen');
+    assert.equal($('.nf .chips').getAttribute('role'), 'group');
+    assert.equal(doc.getElementById($('.nf .chips').getAttribute('aria-labelledby')).textContent, 'Agent');
+    assert.equal($('label[for=nf-folder]').textContent, 'Folder');
+    assert.equal($('label[for=nf-prompt]').textContent, 'First message (optional)');
+    assert.equal($('#nf-folder').value, '/work/app', 'most recent folder filled in');
+    assert.deepEqual(texts('.pick'), ['/work/app', '/work/api']);
+    assert.deepEqual($$('.pick').map(b => b.getAttribute('aria-pressed')), ['true', 'false']);
+    $$('.pick')[1].click();
+    assert.equal($('#nf-folder').value, '/work/api');
+    assert.deepEqual($$('.pick').map(b => b.getAttribute('aria-pressed')), ['false', 'true']);
+    type($('#nf-folder'), '~/elsewhere');
+    assert.deepEqual($$('.pick').map(b => b.getAttribute('aria-pressed')), ['false', 'false'], 'typed path: no recent folder marked');
+    for (const el of [...$$('.nf .chip'), ...$$('.pick'), $('.newform button[type=submit]')]) assert.equal(el.tagName, 'BUTTON');
+    await back('list');
+    assert.equal(w.location.search, '');
+    dom.window.close();
+    use(main);
+  });
+
+  await step('new session: Start posts agent, folder and first message, then opens the session; Back goes to the list, not the sheet', async () => {
+    const main = dom;
+    const o = { reply: { status: 201, body: { id: 'claude:abc', tmux: 'kl-new-claude-1a2b3c', attach: 'tmux attach -t kl-new-claude-1a2b3c', prompt: { status: 'delivered' } } } };
+    use(await open(`${BASE}/?new`, { stub: newStub(o) }));
+    await until(() => view() === 'new' && $('#nf-folder'), 'sheet from a direct link');
+    $$('.nf .chip').find(c => c.textContent === 'Codex').click();
+    assert.deepEqual($$('.nf .chip').map(c => c.getAttribute('aria-pressed')), ['false', 'true']);
+    type($('#nf-folder'), '  ~/proj  ');
+    $('#nf-prompt').value = 'Add a README';
+    submit($('.newform'));
+    await until(() => $('.nf-status').textContent === 'Starting Codex…', 'starting status');
+    assert.ok($('.newform button[type=submit]').disabled, 'no double start');
+    await until(() => view() === 'detail', 'conversation opens');
+    assert.deepEqual(o.posts.map(({ startId, ...p }) => p), [{ agent: 'codex', folder: '~/proj', prompt: 'Add a README' }]);
+    assert.match(o.posts[0].startId, /^[\w-]{8,64}$/, 'a start id, so a repeat never starts twice');
+    assert.equal(w.location.search, `?s=${ABC}`);
+    await until(() => $$('.log .msg').length, 'messages');
+    // Without a first message, nothing is sent for it.
+    $('#back').click();
+    await until(() => view() === 'list', 'back to the list');
+    assert.equal(w.location.search, '');
+    $('#new').click();
+    await until(() => view() === 'new' && $('#nf-folder'), 'sheet again');
+    submit($('.newform'));
+    await until(() => view() === 'detail' && $$('.log .msg').length, 'opened');
+    const { startId, ...second } = o.posts[1];
+    assert.deepEqual(second, { agent: 'claude', folder: '/work/app' });
+    assert.notEqual(startId, o.posts[0].startId, 'another start, another id');
+    await sleep(200); // the list refresh after a start, so closing the window leaves nothing in flight
+    dom.window.close();
+    use(main);
+  });
+
+  await step('new session: refusals shown in place and Start works again; a first message that did not go in waits in the composer', async () => {
+    const main = dom;
+    const o = { reply: { status: 403, body: { error: 'Kiteline only starts agents in folders inside your home folder.', code: 'folder_refused' } }, typeable: true };
+    use(await open(`${BASE}/?new`, { stub: newStub(o) }));
+    await until(() => view() === 'new' && $('#nf-folder'), 'sheet');
+    type($('#nf-folder'), '');
+    submit($('.newform'));
+    assert.equal($('.newform .err').textContent, 'Choose a folder.');
+    assert.equal(o.posts.length, 0, 'nothing posted without a folder');
+    assert.equal($('#nf-folder').getAttribute('aria-invalid'), 'true');
+    type($('#nf-folder'), '/etc');
+    assert.equal($('#nf-folder').getAttribute('aria-invalid'), null, 'editing clears the error state');
+    $('#nf-prompt').focus();
+    submit($('.newform'));
+    await until(() => /home folder/.test($('.newform .err').textContent), 'refusal shown');
+    assert.equal($('.newform .err').getAttribute('role'), 'alert');
+    assert.equal($('#nf-folder').getAttribute('aria-invalid'), 'true', 'folder marked invalid');
+    assert.equal($('#nf-folder').getAttribute('aria-describedby'), 'nf-folder-hint nf-err', 'and described by the error');
+    assert.equal(doc.activeElement, $('#nf-folder'), 'focus goes to the folder');
+    assert.equal(view(), 'new');
+    assert.ok(!$('.newform button[type=submit]').disabled, 'Start enabled again');
+    assert.equal($('#nf-folder').value, '/etc', 'what was typed stays');
+    o.reply = { status: 201, body: { id: 'claude:abc', tmux: 't', attach: 'a', prompt: { error: "Can't see the agent's input line.", code: 'no_prompt' } } };
+    $('#nf-prompt').value = 'Fix the flaky test';
+    submit($('.newform'));
+    let ta = await until(() => view() === 'detail' && $('#msg'), 'composer');
+    assert.equal(ta.value, 'Fix the flaky test', 'the first message waits in the composer');
+    const NOTE = "Started. The first message was not sent: Can't see the agent's input line.";
+    assert.equal($('.composer .err').textContent, NOTE);
+    // The note stays (leaving and coming back) until the message is edited or sent.
+    $$('.composer .textbtn').find(b => b.textContent === 'Screen').click();
+    await until(() => view() === 'screen', 'screen view');
+    await back('detail');
+    ta = await until(() => view() === 'detail' && $('#msg'), 'composer again');
+    assert.equal($('.composer .err').textContent, NOTE, 'note still there');
+    type(ta, 'Fix the flaky test, please');
+    assert.equal($('.composer .err').textContent, '', 'editing clears it');
+    assert.equal(w.localStorage.getItem('kl_note_claude:abc'), null);
+    w.localStorage.removeItem(`kl_draft_claude:abc`);
+    await sleep(200);
+    dom.window.close();
+    use(main);
+  });
+
+  await step('new session: the first message outcome comes on the event stream; a draft already there is kept', async () => {
+    const main = dom;
+    const o = { reply: { status: 201, body: { id: 'claude:abc', tmux: 't', attach: 'a', startId: 'x', prompt: { status: 'pending' } } }, typeable: true };
+    use(await open(`${BASE}/?new`, { stub: newStub(o) }));
+    await until(() => view() === 'new' && $('#nf-folder'), 'sheet');
+    w.localStorage.setItem('kl_draft_claude:abc', 'my own draft');
+    $('#nf-prompt').value = 'Explain the build';
+    submit($('.newform'));
+    const ta = await until(() => view() === 'detail' && $('#msg'), 'conversation');
+    assert.equal(ta.value, 'my own draft');
+    assert.equal($('.composer .err').textContent, '', 'nothing to say while it is on its way');
+    const startId = o.posts[0].startId;
+    w.__es.emit('start', JSON.stringify({ startId: 'someone-elses-start', id: 'claude:abc', prompt: { error: 'not this one', code: 'x' } }));
+    assert.equal($('.composer .err').textContent, '', "another start's outcome is ignored");
+    w.__es.emit('start', JSON.stringify({ startId, id: 'claude:abc', prompt: { error: 'The agent is showing a question with numbered choices. Answer it on the Screen view, then send your message.', code: 'needs_answer' } }));
+    assert.equal($('.composer .err').textContent, 'Started. The first message was not sent: The agent is showing a question with numbered choices. Answer it on the Screen view, then send your message.');
+    assert.equal(ta.value, 'my own draft', 'a draft already there is never overwritten');
+    w.localStorage.removeItem('kl_draft_claude:abc');
+    w.localStorage.removeItem('kl_note_claude:abc');
+    await sleep(200);
+    dom.window.close();
+    use(main);
+  });
+
+  await step('new session: a slow start says you can leave; leaving keeps the result (a toast opens it)', async () => {
+    const main = dom;
+    const o = { delay: 11000, typeable: true, reply: { status: 201, body: { id: 'claude:abc', tmux: 't', attach: 'a', startId: 'x', prompt: { error: 'Something is already in the input.', code: 'desk_typing' } } } };
+    use(await open(`${BASE}/`, { stub: newStub(o) }));
+    (await until(() => view() === 'list' && $('#new'), 'list')).click();
+    await until(() => view() === 'new' && $('#nf-folder'), 'sheet');
+    $('#nf-prompt').value = 'Tidy the imports';
+    submit($('.newform'));
+    await until(() => $('.nf-status').textContent === 'Still starting… You can leave this page: the session will appear in the list.', 'still starting', 12000);
+    await back('list');
+    const t = await until(() => visible($('#toast')) && /not sent/.test($('#toast').textContent) && $('#toast'), 'toast', 5000);
+    assert.equal(t.getAttribute('role'), 'status');
+    assert.equal(t.querySelector('span').textContent, 'Claude Code: the first message was not sent. It is waiting in the session.');
+    assert.equal(view(), 'list', 'stays where the person is');
+    assert.equal(w.localStorage.getItem('kl_draft_claude:abc'), 'Tidy the imports', 'the message is kept for the composer');
+    [...t.querySelectorAll('button')].find(b => b.textContent === 'Open').click();
+    await until(() => view() === 'detail' && $('#msg'), 'opened from the toast');
+    assert.equal($('#msg').value, 'Tidy the imports');
+    assert.equal($('.composer .err').textContent, 'Started. The first message was not sent: Something is already in the input.');
+    assert.ok(!visible($('#toast')), 'toast closed');
+    w.localStorage.removeItem('kl_draft_claude:abc');
+    w.localStorage.removeItem('kl_note_claude:abc');
+    await sleep(200);
+    dom.window.close();
+    use(main);
+  });
+
+  await step('new session: nothing installed → says so, no Start', async () => {
+    const main = dom;
+    const o = { folders: { agents: [], folders: [] }, reply: { status: 500, body: {} } };
+    use(await open(`${BASE}/?new`, { stub: newStub(o) }));
+    await until(() => view() === 'new' && /installed/.test($('main').textContent), 'note');
+    assert.equal($('.lede').textContent, 'Neither Claude Code nor Codex is installed on the computer. Install one, then come back.');
+    assert.equal($('.newform'), null);
+    dom.window.close();
+    use(main);
+  });
+
   await step('service worker: always shows a notification; payload → title, body, tag, renotify, url; tap focuses and posts, or opens /?s=<id>', async () => {
     const shown = [], posted = [], opened = [], focused = [], listeners = {}, cache = new Map();
     let windows = [];
@@ -917,6 +1109,250 @@ try {
     await change({});
     assert.deepEqual(calls, ['GET /api/push', 'subscribe', 'PUT /api/push/subscription']);
     assert.match(fs.readFileSync(path.resolve(import.meta.dirname, '../sw.js'), 'utf8'), /const SHELL = 'kl-shell-v3';/);
+  });
+
+  // ---------- Changes view ----------
+  const DIFF = 'diff --git a/src/a.rs b/src/a.rs\nindex 1111111..2222222 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -10,3 +10,4 @@ fn main() {\n ctx\n-old line\n+new line\n+  more <b>x</b>\n\\ No newline at end of file\n';
+  const changesStub = (sum, calls) => async (u, opts) => {
+    const url = new URL(u), p = url.pathname;
+    const record = () => { calls.push({ p, body: opts.body ? JSON.parse(opts.body) : null, method: opts.method || 'GET' }); };
+    if (p === `/api/sessions/${ABC}/changes`) { record(); return json(sum()); }
+    if (p === `/api/sessions/${ABC}/changes/file`) {
+      record();
+      const f = url.searchParams.get('path');
+      if (f === 'img.png') return json({ path: f, status: 'modified', binary: true, diff: 'Binary files a/img.png and b/img.png differ\n' });
+      return json({ path: f, status: 'modified', binary: false, diff: DIFF, note: f === 'big.txt' ? 'Large diff: showing the first 3000 of 9000 lines. See the rest on the computer.' : undefined });
+    }
+    for (const k of ['send', 'commit', 'push']) if (p === `/api/sessions/${ABC}/${k}`) { record(); return calls.reply[k](JSON.parse(opts.body)); }
+  };
+  const FILES = [
+    { path: 'src/a.rs', status: 'modified', staged: false, unstaged: true, added: 2, removed: 1, binary: false },
+    { path: 'new.txt', status: 'untracked', staged: false, unstaged: true, added: 1, removed: 0, binary: false },
+    { path: 'img.png', status: 'modified', staged: false, unstaged: true, binary: true },
+  ];
+  const summary = (o = {}) => ({ repo: true, folder: 'app', branch: 'main', detached: false, initial: false, upstream: 'origin/main', ahead: 0, behind: 0, files: FILES, moreFiles: 0, incomplete: false, skipped: 0, mayCommit: false, ...(o.mayCommit ? {} : { allowCommand: 'kl devices allow-commit dev-123' }), ...o });
+
+  await step('changes tab: a folder not on this computer is said plainly; files with +/- counts; tap → diff with line numbers; comment on a line goes to the agent as "In path:line — note"', async () => {
+    const main = dom;
+    use(await open(`${BASE}/?s=${ABC}`));
+    await until(() => view() === 'detail' && $$('.log .msg').length, 'conversation');
+    assert.deepEqual(texts('.stabs .stab'), ['Conversation', 'Changes']);
+    assert.equal($('.stab[aria-current=page]').textContent, 'Conversation');
+    assert.equal($('.stabs').getAttribute('aria-label'), 'Session views');
+    $$('.stab')[1].click();
+    await until(() => view() === 'changes' && $('.cnote'), 'changes view');
+    assert.equal(w.location.search, `?s=${ABC}&changes`);
+    assert.equal($('#backlabel').textContent, 'Session');
+    assert.equal($('.stab[aria-current=page]').textContent, 'Changes');
+    assert.match($('.cnote').textContent, /isn't on this computer/, 'the real server: /work/app does not exist here');
+    assert.deepEqual(texts('h1'), [$('h1.otitle').textContent]);
+
+    const calls = []; calls.reply = {};
+    w.__stub = changesStub(() => summary({ ahead: 2, behind: 1 }), calls);
+    $$('.stab')[0].click();
+    await until(() => view() === 'detail', 'conversation tab');
+    assert.equal(w.location.search, `?s=${ABC}`);
+    $$('.stab')[1].click();
+    await until(() => $$('.cfiles li').length === 3, 'files');
+    assert.equal($('.cwhere').textContent, 'app · main → origin/main · 2 ahead · 1 behind');
+    assert.equal($('.head .n').textContent, '3');
+    assert.deepEqual($$('.cfiles li').map(li => [li.querySelector('.cst').textContent, li.querySelector('.cpath').textContent, li.querySelector('.cnum').textContent]),
+      [['M', 'src/a.rs', '+2−1'], ['U', 'new.txt', '+1−0'], ['M', 'img.png', 'binary']]);
+    assert.equal($('.cnum').getAttribute('aria-label'), '2 added, 1 removed');
+    assert.equal($('.cst').getAttribute('aria-label'), 'modified');
+    assert.equal($$('.cpick').length, 0, 'no file choice without the permission');
+    assert.equal($('#cmsg'), null, 'no commit box without the permission');
+    assert.match($('main').textContent, /To commit and push from this phone, allow it on your computer:/);
+    assert.equal($('.cbody .desk').textContent, '$ kl devices allow-commit dev-123');
+    assert.equal($$('.cwarn').length, 0, 'a complete list has no warning');
+
+    $$('.cfile')[0].click();
+    await until(() => $$('.diff button.dl').length === 4, 'diff lines');
+    assert.equal(w.location.search, `?s=${ABC}&changes&file=src%2Fa.rs`);
+    assert.equal($('#backlabel').textContent, 'Changes');
+    assert.equal($('.cwhere').textContent, 'src/a.rs');
+    assert.deepEqual($$('.diff button.dl').map(b => [b.className, b.querySelector('.ln').textContent, b.querySelector('.sg').textContent, b.querySelector('.tx').textContent]),
+      [['dl ctx', '10', ' ', 'ctx'], ['dl del', '11', '−', 'old line'], ['dl add', '11', '+', 'new line'], ['dl add', '12', '+', '  more <b>x</b>']]);
+    assert.equal($('.diff b'), null, 'diff text is never HTML');
+    assert.equal($('.dl.hunk').textContent, '@@ -10,3 +10,4 @@ fn main() {');
+    assert.equal($('.dl.meta').textContent, 'No newline at end of file');
+    assert.equal($$('.diff button.dl')[2].getAttribute('aria-label'), 'Line 11, added: new line. Comment');
+    assert.match($('.chint').textContent, /Tap a line/);
+
+    // Comment on an added line → the normal send path, formatted for the agent.
+    calls.reply.send = () => json({ status: 'delivered', via: 'tmux' });
+    $$('.diff button.dl')[2].click();
+    const form = await until(() => $('.ccomment'), 'comment form');
+    assert.equal(form.previousSibling.querySelector('button').textContent.includes('new line'), true, 'right under the line');
+    assert.equal(form.querySelector('label').textContent, 'Comment on src/a.rs:11');
+    assert.equal(doc.activeElement, form.querySelector('textarea'));
+    submit(form);
+    assert.equal(form.querySelector('.cstatus').textContent, 'Write a note first.');
+    form.querySelector('textarea').value = 'rename this to total';
+    submit(form);
+    await until(() => /Delivered ✓/.test(form.querySelector('.cstatus').textContent), 'delivered');
+    const sent = calls.filter(c => c.p.endsWith('/send'));
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].body.text, 'In src/a.rs:11 — rename this to total');
+    assert.match(sent[0].body.deliveryId, /^[\w-]{8,64}$/);
+    assert.equal(form.querySelector('textarea').value, '', 'note cleared once sent');
+
+    // A refusal (someone typing at the desk) shows in place; the same note again keeps its delivery id.
+    calls.reply.send = () => json({ error: 'Something is already in the agent’s input at the computer (“wip”). Not typing over it.', code: 'desk_typing' }, 409);
+    form.querySelector('button.line').click();
+    assert.equal($('.ccomment'), null, 'Cancel closes the form');
+    $$('.diff button.dl')[1].click();
+    const f2 = await until(() => $('.ccomment'), 'second form');
+    assert.equal(f2.querySelector('label').textContent, 'Comment on src/a.rs:11 (removed line)');
+    f2.querySelector('textarea').value = 'why remove this?';
+    submit(f2);
+    await until(() => /Not typing over it/.test(f2.querySelector('.cstatus').textContent), 'refusal shown');
+    assert.ok(f2.querySelector('.cstatus').classList.contains('err'));
+    submit(f2);
+    await until(() => calls.filter(c => c.p.endsWith('/send')).length === 3, 'retry');
+    const [, a, b] = calls.filter(c => c.p.endsWith('/send')).map(c => c.body);
+    assert.equal(a.text, 'In src/a.rs:11 (removed line) — why remove this?');
+    assert.equal(a.deliveryId, b.deliveryId, 'never typed twice');
+
+    await back('changes');
+    await until(() => $$('.cfiles li').length === 3, 'files again');
+    assert.equal(w.location.search, `?s=${ABC}&changes`);
+    $$('.cfile')[2].click();
+    await until(() => /Binary file/.test($('main').textContent), 'binary file');
+    assert.equal($('.diff'), null);
+    w.history.back();
+    await until(() => $$('.cfiles li').length === 3, 'files again');
+
+    // A path with spaces or quotes is one quoted token for the agent; one with control characters is refused.
+    for (const [file, want] of [['my "odd" file.txt', 'In "my \\"odd\\" file.txt":11 — check'], ['esc\u001b[31m.txt', null]]) {
+      await w.openChanges(decodeURIComponent(ABC), true, file);
+      await until(() => $$(".diff button.dl").length === 4, `diff of ${file}: ${$("main").textContent} ${w.location.search}`);
+      $$('.diff button.dl')[2].click();
+      const f = await until(() => $('.ccomment'), 'comment form');
+      f.querySelector('textarea').value = 'check';
+      const before = calls.filter(c => c.p.endsWith('/send')).length;
+      calls.reply.send = () => json({ status: 'delivered', via: 'tmux' });
+      submit(f);
+      if (want) {
+        await until(() => /Delivered/.test(f.querySelector('.cstatus').textContent), 'quoted path delivered');
+        assert.equal(calls.filter(c => c.p.endsWith('/send')).at(-1).body.text, want);
+      } else {
+        assert.match(f.querySelector('.cstatus').textContent, /control characters: comment on it at the computer/);
+        assert.equal(calls.filter(c => c.p.endsWith('/send')).length, before, 'nothing sent');
+      }
+      w.history.back();
+      await until(() => $$('.cfiles li').length === 3, 'files again');
+    }
+    w.history.replaceState(null, '', `/?s=${ABC}&changes&file=big.txt`);
+    $('#back').click(); // no history state: back to the conversation
+    await until(() => view() === 'detail' && $$('.log .msg').length, 'conversation');
+    w.__stub = null;
+    dom.window.close();
+    use(main);
+  });
+
+  await step('commit and push: allowed on the computer only (the phone can turn it off), new files unticked, confirm step names the files, hook output on failure, focus on the outcome, then commit and push', async () => {
+    const main = dom;
+    use(await open(`${BASE}/?settings`));
+    const row = await until(() => $('.set li.mc'), 'setting');
+    const me = (await (await w.fetch('/api/devices')).json()).devices.find(d => d.current);
+    assert.equal(row.querySelector('.t').textContent, 'May commit and pushOff', 'off by default');
+    assert.equal($$('[role=switch]').length, 0, 'no switch the phone could turn on');
+    assert.equal(row.querySelector('button'), null);
+    assert.match(row.querySelector('.d').textContent, /Allowing it is done on your computer/);
+    assert.equal($('.mc-how .desk').textContent, `$ kl devices allow-commit ${me.id}`);
+    // The phone can't allow itself.
+    const on = await w.fetch('/api/device/permissions', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mayCommit: true }) });
+    assert.equal(on.status, 403);
+    assert.match((await on.json()).error, new RegExp(`kl devices allow-commit ${me.id}`));
+    execFileSync(KL, ['devices', 'allow-commit', me.id], { env });
+    assert.match(execFileSync(KL, ['devices'], { env }).toString(), /may commit and push/);
+    dom.window.close();
+    use(await open(`${BASE}/?settings`));
+    const row2 = await until(() => $('.set li.mc'), 'setting again');
+    assert.equal(row2.querySelector('.t').textContent, 'May commit and pushOn');
+    assert.match(row2.querySelector('.d').textContent, /confirm; git hooks still run/);
+    assert.equal($('.mc-how').textContent, '', 'no command needed while on');
+    row2.querySelector('button').click(); // Turn off, from the phone
+    await until(() => /Off$/.test($('.set li.mc .t').textContent), 'turned off');
+    assert.equal(doc.activeElement, $('.set li.mc .st'), 'focus stays on the setting');
+    assert.equal((await (await w.fetch('/api/devices')).json()).devices.find(d => d.current).mayCommit, false, 'stored on the server');
+    assert.equal($('.mc-how .desk').textContent, `$ kl devices allow-commit ${me.id}`);
+    dom.window.close();
+
+    const calls = []; calls.reply = {};
+    let sum = summary({ mayCommit: true, ahead: 1 });
+    use(await open(`${BASE}/?s=${ABC}&changes`, { stub: changesStub(() => sum, calls) }));
+    await until(() => $$('.cpick').length === 3, 'checkboxes');
+    assert.deepEqual($$('.cpick').map(c => c.checked), [true, false, true], 'changed files chosen at first; a new file only when ticked');
+    assert.equal($('.cpick').getAttribute('aria-label'), 'Include src/a.rs in the commit');
+    const commitBtn = () => $$('.cform .btn').find(b => /^Commit \d/.test(b.textContent));
+    assert.equal(commitBtn().textContent, 'Commit 2 files');
+    const tick = (i, on) => { const p = $$('.cpick')[i]; p.checked = on; p.dispatchEvent(new w.Event('change')); };
+    tick(1, true);
+    assert.equal(commitBtn().textContent, 'Commit 3 files');
+    tick(2, false);
+    assert.equal(commitBtn().textContent, 'Commit 2 files');
+    commitBtn().click();
+    assert.equal($('.cstatus .err').textContent, 'Write a commit message first.');
+    assert.equal($('.cconfirm'), null);
+    $('#cmsg').value = 'Fix the total'; $('#cmsg').dispatchEvent(new w.Event('input'));
+    commitBtn().click();
+    assert.equal($('.cconfirm p').textContent, 'Commit 2 files to main? Hooks run on the computer.');
+    assert.deepEqual(texts('.cconfirm-files li'), ['src/a.rs', 'new.txt'], 'the confirm step names the files');
+    assert.equal(doc.activeElement.textContent, 'Commit', 'focus on the confirm button');
+    $$('.cconfirm button').find(b => b.textContent === 'Cancel').click();
+    assert.equal($('.cconfirm'), null);
+    assert.equal(calls.filter(c => c.p.endsWith('/commit')).length, 0, 'nothing sent before confirming');
+
+    calls.reply.commit = () => json({ error: 'The commit did not go through (a hook may have stopped it).', code: 'commit_failed', output: 'pre-commit: lint failed in src/a.rs\n' }, 422);
+    commitBtn().click();
+    // Changing the choice or the message while the confirm step is open does not change what it commits.
+    tick(2, true);
+    $('#cmsg').value = 'Something else'; $('#cmsg').dispatchEvent(new w.Event('input'));
+    $$('.cconfirm button').find(b => b.textContent === 'Commit').click();
+    await until(() => $('.cout'), 'hook output');
+    assert.equal($('.cout').textContent, 'pre-commit: lint failed in src/a.rs\n');
+    assert.match($('.cstatus .err').textContent, /did not go through/);
+    const c1 = calls.find(c => c.p.endsWith('/commit')).body;
+    assert.deepEqual(c1, { message: 'Fix the total', paths: ['src/a.rs', 'new.txt'], confirm: true });
+    assert.deepEqual(c1.paths, ['src/a.rs', 'new.txt'], 'img.png, ticked while confirming, is not committed');
+    assert.equal($('#cmsg').value, 'Something else', 'the message stays after a failure');
+    assert.deepEqual($$('.cpick').map(c => c.checked), [true, true, true], 'and so does the choice');
+    tick(2, false);
+    $('#cmsg').value = 'Fix the total'; $('#cmsg').dispatchEvent(new w.Event('input'));
+    assert.equal(doc.activeElement, $('.cstatus'), 'focus on the outcome');
+
+    calls.reply.commit = () => { sum = summary({ mayCommit: true, ahead: 2, files: [FILES[2]] }); return json({ ok: true, commit: 'abc1234', subject: 'Fix the total', output: '' }); };
+    commitBtn().click();
+    $$('.cconfirm button').find(b => b.textContent === 'Commit').click();
+    await until(() => /Committed abc1234/.test($('.cstatus')?.textContent || ''), 'committed');
+    assert.equal($('.cstatus').textContent, 'Committed abc1234 “Fix the total”.');
+    assert.equal(doc.activeElement, $('.cstatus'), 'focus on the outcome, not lost with the redrawn list');
+    assert.equal($$('.cfiles li').length, 1);
+    assert.equal($('#cmsg').value, '');
+
+    calls.reply.push = () => { sum = summary({ mayCommit: true, ahead: 0, files: [FILES[2]] }); return json({ ok: true, branch: 'main', upstream: 'origin/main', output: '' }); };
+    $$('.cform .btn').find(b => b.textContent === 'Push to origin/main').click();
+    assert.equal($('.cconfirm p').textContent, 'Push 2 commits on main to origin/main?');
+    $$('.cconfirm button').find(b => b.textContent === 'Push').click();
+    await until(() => /Pushed to origin\/main/.test($('.cstatus')?.textContent || ''), 'pushed');
+    assert.deepEqual(calls.find(c => c.p.endsWith('/push')).body, { confirm: true });
+    assert.equal(doc.activeElement, $('.cstatus'), 'focus on the push outcome');
+    assert.equal($$('.cform .btn').find(b => /^Push/.test(b.textContent)), undefined, 'nothing left to push');
+
+    // A long list: the confirm step names the first files and says how many more; an incomplete list says so.
+    const many = Array.from({ length: 20 }, (_, i) => ({ path: `src/f${String(i).padStart(2, '0')}.rs`, status: 'modified', staged: false, unstaged: true, added: 1, removed: 0, binary: false }));
+    sum = summary({ mayCommit: true, files: many, incomplete: true, skipped: 2 });
+    $('.cbar .textbtn').click();
+    await until(() => $$('.cpick').length === 20, 'many files');
+    assert.deepEqual(texts('.cwarn').map(t => t.split(':')[0]), ['This list may be incomplete', '2 changed files have names the phone can’t show safely (unusual characters)']);
+    $('#cmsg').value = 'Many'; $('#cmsg').dispatchEvent(new w.Event('input'));
+    commitBtn().click();
+    assert.deepEqual(texts('.cconfirm-files li'), [...many.slice(0, 7).map(f => f.path), 'and 13 more']);
+    w.__stub = null;
+    dom.window.close();
+    use(main);
   });
 
   await step('no script errors in the app', async () => {
