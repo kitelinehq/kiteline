@@ -1,0 +1,152 @@
+name: release-check
+
+# By hand only: install a PUBLISHED release the way a user does, with no GitHub sign-in (curl | sh, the
+# Homebrew tap, the .deb and .rpm from the release page), on GitHub-hosted runners: Linux x86_64 and arm64,
+# macOS Intel (macos-15-intel) and Apple silicon (macos-15). On macOS it also runs the installer and upgrade
+# end-to-end tests and the HTTP smoke test from the release tag against the downloaded binary.
+# Run: gh workflow run release-check.yml -f version=0.1.0
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Published version to check, without the v (e.g. 0.1.0)"
+        type: string
+        required: true
+      install_url:
+        description: "Install script URL for the curl test"
+        type: string
+        default: "https://github.com/kitelinehq/kiteline/releases/latest/download/install.sh"
+
+permissions:
+  contents: read
+
+jobs:
+  curl:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      V: ${{ inputs.version }}
+      URL: ${{ inputs.install_url }}
+    steps:
+      - name: curl | sh, then kl --version and the binary's CPU type
+        run: |
+          set -eu
+          uname -sm
+          echo "install script: $URL"
+          curl -fsSL "$URL" | sh
+          kl="$HOME/.local/bin/kl"
+          got=$("$kl" --version); echo "$got"
+          [ "$got" = "kl $V" ]
+          "$HOME/.local/bin/kiteline" --version
+          case "$(uname -s)/$(uname -m)" in
+            Darwin/*)
+              # The installed binary must be this CPU's only (an Intel binary would also run on Apple silicon,
+              # under Rosetta, and pass --version).
+              echo "Apple silicon hardware: $(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)"
+              for b in kl kiteline; do
+                archs=$(lipo -archs "$HOME/.local/bin/$b"); echo "$b: lipo -archs = $archs"
+                [ "$archs" = "$(uname -m)" ]
+              done
+              if [ "$(uname -m)" = arm64 ]; then codesign -v "$kl"; echo "codesign -v: ok"; fi ;;
+            Linux/x86_64) t=$(file -b "$kl"); echo "$t"; case "$t" in *x86-64*) ;; *) exit 1 ;; esac ;;
+            Linux/aarch64) t=$(file -b "$kl"); echo "$t"; case "$t" in *aarch64*) ;; *) exit 1 ;; esac ;;
+            *) echo "unexpected runner $(uname -sm)"; exit 1 ;;
+          esac
+
+  macos-e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      V: ${{ inputs.version }}
+      URL: ${{ inputs.install_url }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: v${{ inputs.version }}
+          persist-credentials: false
+      - name: Download the release binary (curl | sh, no sign-in)
+        run: |
+          set -eu
+          uname -sm; sw_vers -productVersion
+          curl -fsSL "$URL" | sh
+          [ "$("$HOME/.local/bin/kl" --version)" = "kl $V" ]
+      - name: Installer e2e with the release binary
+        run: KL="$HOME/.local/bin/kl" tests/e2e/install.sh
+      - name: Upgrade e2e (kl install --dry-run) with the release binary
+        run: KL="$HOME/.local/bin/kl" tests/e2e/upgrade.sh
+      - name: HTTP smoke test with the release binary
+        run: tests/smoke.sh "$HOME/.local/bin/kl"
+
+  brew:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      V: ${{ inputs.version }}
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - name: brew install kitelinehq/tap/kiteline
+        run: |
+          set -eu
+          uname -sm; echo "brew prefix: $(brew --prefix)"
+          brew install kitelinehq/tap/kiteline
+          got=$(kl --version); echo "$got"
+          [ "$got" = "kl $V" ]
+          archs=$(lipo -archs "$(brew --prefix)/bin/kl"); echo "lipo -archs = $archs"
+          [ "$archs" = "$(uname -m)" ]
+          brew info kitelinehq/tap/kiteline | head -3
+          brew uninstall kiteline
+
+  deb:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      V: ${{ inputs.version }}
+    steps:
+      - name: Download the .deb from the release, check its .sha256, apt install
+        run: |
+          set -eu
+          base=https://github.com/kitelinehq/kiteline/releases/download/v$V
+          f=kiteline_${V}_${{ matrix.arch }}.deb
+          curl -fsSLO "$base/$f"; curl -fsSLO "$base/$f.sha256"
+          sha256sum -c "$f.sha256"
+          sudo apt-get install -y -qq "./$f"
+          got=$(kl --version); echo "$got"
+          [ "$got" = "kl $V" ]
+          sudo apt-get remove -y -qq kiteline
+
+  rpm:
+    runs-on: ubuntu-latest
+    container: fedora:45
+    timeout-minutes: 10
+    env:
+      V: ${{ inputs.version }}
+    steps:
+      - name: Download the .rpm from the release, check its .sha256, dnf install
+        run: |
+          set -eu
+          base=https://github.com/kitelinehq/kiteline/releases/download/v$V
+          f=kiteline-$V-1.x86_64.rpm
+          curl -fsSLO "$base/$f"; curl -fsSLO "$base/$f.sha256"
+          sha256sum -c "$f.sha256"
+          dnf install -y -q "./$f"
+          got=$(kl --version); echo "$got"
+          [ "$got" = "kl $V" ]
+          dnf remove -y -q kiteline
