@@ -23,6 +23,50 @@ Mac or Linux computer, with no Kiteline account and nothing to install from an a
 - **Get a notification** when an agent needs you or has finished.
 - **See the live screen** of a session.
 
+## Install
+
+Kiteline works on macOS and Linux. Pick one way:
+
+### One-line install
+
+```sh
+curl -fsSL https://kiteline.dev/install | sh
+```
+
+It puts `kl` and `kiteline` in `~/.local/bin`, never uses sudo, never edits your shell profile, and checks the
+download against the release checksums. Run it again to upgrade.
+
+### Homebrew (macOS)
+
+```sh
+brew install kitelinehq/tap/kiteline
+```
+
+### Linux packages
+
+Download the package for your computer from the
+[latest release](https://github.com/kitelinehq/kiteline/releases/latest), then install it from that folder:
+
+```sh
+sudo apt install ./kiteline_<version>_amd64.deb      # Debian, Ubuntu (or _arm64.deb)
+sudo dnf install ./kiteline-<version>-1.x86_64.rpm   # Fedora (or .aarch64.rpm)
+```
+
+### Build from source
+
+With a current Rust toolchain ([rustup.rs](https://rustup.rs)):
+
+```sh
+git clone https://github.com/kitelinehq/kiteline
+cd kiteline
+cargo install --locked --path crates/kl-cli   # puts kl and kiteline in ~/.cargo/bin
+```
+
+### After installing
+
+Check it worked with `kl --version`. To keep Kiteline running in the background, run `kl install`. See
+[docs/configuration.md](docs/configuration.md) for upgrades and service details.
+
 ## Get started
 
 1. [Install Kiteline](#install) on the computer where your agents run.
@@ -39,19 +83,6 @@ Mac or Linux computer, with no Kiteline account and nothing to install from an a
 ---
 
 ## For developers
-
-### Install
-
-Build from source with a current Rust toolchain ([rustup.rs](https://rustup.rs)):
-
-```sh
-git clone https://github.com/kitelinehq/kiteline
-cd kiteline
-cargo install --locked --path crates/kl-cli   # puts kl and kiteline in ~/.cargo/bin
-```
-
-macOS or Linux. To keep it running in the background, run `kl install`. See
-[docs/configuration.md](docs/configuration.md) for upgrades and service details.
 
 ### How the phone connects
 
