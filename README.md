@@ -107,12 +107,12 @@ notifications), so pick one:
 | `kl install [--dry-run]`, `kl uninstall` | Background service |
 | `kl status`, `kl doctor` | Is it running; what's wrong |
 | `kl hooks install [--settings FILE]`, `kl hooks uninstall`, `kl hooks` | Claude Code hooks: approvals on the phone, instant "arrived/done" (merges into `~/.claude/settings.json`, keeps a backup) |
-| `kl codex [args]` | Start Codex on Kiteline's shared Codex server, so the phone can send to it without typing |
+| `kl codex [args]` | Start Codex on Kiteline's shared Codex server, so the phone can send to it and answer its command and file-edit approvals |
 
 ### More details
 
 - **Controlling sessions and notifications.** Send messages, keys and live screen work in tmux, iTerm2 and
-  Terminal.app. Run `kl hooks install` once for Claude Code approvals. To send to Codex from the phone, start it with `kl codex`.
+  Terminal.app. Run `kl hooks install` once for Claude Code approvals. To reply to Codex and answer its approvals from the phone, start it with `kl codex`.
   See [docs/sessions.md](docs/sessions.md).
 - **Security model.** Pairing, device approval, hashed passwords, rate limits, strict Origin checks and what
   notifications reveal. See [docs/security.md](docs/security.md), the [threat model](docs/threat-model.md) and
